@@ -1,18 +1,29 @@
 import AppKit
 import Combine
-import ServiceManagement
 
+/// 排行里的一行：同一个软件的进程合并成一行，数值是组内合计
 struct ProcItem: Identifiable, Equatable {
-    let pid: pid_t
+    /// 软件名：同一个 .app 包里的进程共用一个名字
     let name: String
-    let footprint: UInt64
+    /// 合计数值：内存是字节，CPU 是百分比（100 = 一个核），磁盘是每秒读写字节合计
+    let value: Double
+    /// 组内进程数
+    let count: Int
     let icon: NSImage?
 
-    var id: pid_t { pid }
+    var id: String { name }
 
     static func == (lhs: ProcItem, rhs: ProcItem) -> Bool {
-        lhs.pid == rhs.pid && lhs.footprint == rhs.footprint
+        lhs.name == rhs.name && lhs.value == rhs.value && lhs.count == rhs.count
     }
+}
+
+/// 合并后的一组进程：在后台线程上算出来的，还不含图标
+struct ProcessGroup {
+    let name: String
+    let value: Double
+    let count: Int
+    let iconPath: String?
 }
 
 /// 悬浮窗外观：圆环面板，或横条 + 向下展开的窄条详细页
@@ -21,6 +32,7 @@ enum HUDStyle: String {
     case bar
 }
 
+/// 所有设置只在本次运行期间有效：应用不写任何文件，也不记偏好设置，重启后回到下面的默认值
 final class MemoryViewModel: ObservableObject {
     @Published private(set) var stats = MemoryStats()
     @Published private(set) var processes: [ProcItem] = []
@@ -30,7 +42,9 @@ final class MemoryViewModel: ObservableObject {
 
     @Published var isExpanded = false {
         didSet {
-            if isExpanded != oldValue { onExpansionChanged?() }
+            guard isExpanded != oldValue else { return }
+            onExpansionChanged?()
+            updateNetworkSampling()
         }
     }
 
@@ -38,10 +52,9 @@ final class MemoryViewModel: ObservableObject {
     @Published var expandsLeft = false
 
     /// 悬浮窗外观。切换时两种外观共用同一个位置锚点
-    @Published var hudStyle: HUDStyle {
+    @Published var hudStyle: HUDStyle = .bar {
         didSet {
             guard hudStyle != oldValue else { return }
-            defaults.set(hudStyle.rawValue, forKey: Keys.hudStyle)
             onSettingsChanged?()
         }
     }
@@ -55,15 +68,13 @@ final class MemoryViewModel: ObservableObject {
     /// 横条外观下详细页内容本身的高度：视图量出来上报
     @Published private(set) var barContentHeight: CGFloat = 0
 
-    /// 点击面板锁定的展开状态：锁定后鼠标移开也不收起，再点一次解锁。不跨重启保留
+    /// 点击面板锁定的展开状态：锁定后鼠标移开也不收起，再点一次解锁
     @Published var isLocked = false
 
-    /// 右键菜单的「锁定缩略图」：开启后鼠标移上去不自动展开，缩略图保持收起；
-    /// 点缩略图仍能手动展开。跨重启保留
-    @Published var locksThumbnail: Bool {
+    /// 右键菜单的「锁定缩略图」：开启后鼠标移上去不自动展开，缩略图保持收起；点缩略图仍能手动展开
+    @Published var locksThumbnail = false {
         didSet {
             guard locksThumbnail != oldValue else { return }
-            defaults.set(locksThumbnail, forKey: Keys.locksThumbnail)
             // 菜单是在面板上打开的，这时面板多半已被悬停展开：立刻收起，之后不再自动展开
             if locksThumbnail, !isLocked {
                 cancelHover()
@@ -75,66 +86,86 @@ final class MemoryViewModel: ObservableObject {
     /// 正在拖动窗口：期间不响应悬停，也不改窗口尺寸
     var isDragging = false
 
-    @Published var alwaysOnTop: Bool {
+    /// 正在拖边界改宽度：期间不响应悬停，面板不会因为鼠标离开窗口而自己收起
+    var isResizing = false
+
+    @Published var alwaysOnTop = true {
         didSet {
-            defaults.set(alwaysOnTop, forKey: Keys.alwaysOnTop)
             onSettingsChanged?()
         }
     }
 
-    @Published var opacity: Double {
+    @Published var opacity: Double = 1.0 {
         didSet {
-            defaults.set(opacity, forKey: Keys.opacity)
-            onSettingsChanged?()
-        }
-    }
-
-    @Published var showProcesses: Bool {
-        didSet {
-            defaults.set(showProcesses, forKey: Keys.showProcesses)
-            if showProcesses { sampleProcesses() }
             onSettingsChanged?()
         }
     }
 
     /// 趋势窗口时长（秒）。折线图自己按采样频率来读，这里只负责记住选择
-    @Published var trendWindow: Double {
+    @Published var trendWindow: Double = 10
+
+    /// CPU 卡片显示每个核心的占用（true）还是总占用（false）：由右键菜单切换
+    @Published var cpuShowsCores = true
+
+    /// 底部显示 GPU 详情（true）还是进程排行：点 GPU 卡片切换
+    @Published var showsGPUDetail = false {
         didSet {
-            guard trendWindow != oldValue else { return }
-            defaults.set(trendWindow, forKey: Keys.trendWindow)
+            guard showsGPUDetail != oldValue else { return }
+            // 底部只显示一种：打开 GPU 详情时收起进程排行
+            if showsGPUDetail, processMetric != nil { processMetric = nil }
+            // 只有 GPU 详情显示时才统计帧率
+            systemSampler.setFrameRateTracking(showsGPUDetail)
+            // 底部内容变了会改内容高度，圆环面板的窗口要跟着重排
+            onSettingsChanged?()
+            updateNetworkSampling()
         }
     }
 
-    /// CPU 卡片显示每个核心的占用（true）还是总占用（false）
-    @Published var cpuShowsCores: Bool {
+    @Published var refreshInterval: Double = 1 {
         didSet {
-            guard cpuShowsCores != oldValue else { return }
-            defaults.set(cpuShowsCores, forKey: Keys.cpuShowsCores)
-        }
-    }
-
-    @Published var refreshInterval: Double {
-        didSet {
-            defaults.set(refreshInterval, forKey: Keys.refreshInterval)
             scheduleTimer()
         }
     }
 
-    @Published var launchAtLogin: Bool {
+    /// 进程列表按哪一项排行：点内存、CPU 或磁盘图选中；没有选中任何卡片时列表收起
+    @Published var processMetric: ProcessSampler.Metric? = .memory {
         didSet {
-            guard launchAtLogin != oldValue else { return }
-            if !applyLaunchAtLogin(launchAtLogin) {
-                launchAtLogin = SMAppService.mainApp.status == .enabled
-                onLaunchAtLoginFailed?()
-            }
+            guard processMetric != oldValue else { return }
+            // 底部只显示一种：选中排行时收起 GPU 详情
+            if processMetric != nil, showsGPUDetail { showsGPUDetail = false }
+            if processMetric != nil { sampleProcesses() }
+            // 列表显隐会改内容高度，圆环面板的窗口要跟着重排
+            onSettingsChanged?()
+            updateNetworkSampling()
+        }
+    }
+
+    /// 进程列表条数：5 / 10 / 15
+    @Published var processLimit = 5 {
+        didSet {
+            guard processLimit != oldValue else { return }
+            if processMetric != nil { sampleProcesses() }
+            onSettingsChanged?()
+        }
+    }
+
+    /// 圆环面板详细页的宽度：拖边界调整
+    @Published var ringDetailWidth: CGFloat = HUDMetrics.detailWidth {
+        didSet {
+            if ringDetailWidth != oldValue { onSettingsChanged?() }
+        }
+    }
+
+    /// 横条面板详细页的宽度：拖边界调整
+    @Published var barDetailWidth: CGFloat = HUDMetrics.barWidth {
+        didSet {
+            if barDetailWidth != oldValue { onSettingsChanged?() }
         }
     }
 
     var onExpansionChanged: (() -> Void)?
     var onSettingsChanged: (() -> Void)?
-    var onLaunchAtLoginFailed: (() -> Void)?
 
-    private let defaults = UserDefaults.standard
     private var timer: Timer?
     private var tick = 0
     private let networkSampler = NetworkRateSampler()
@@ -144,59 +175,45 @@ final class MemoryViewModel: ObservableObject {
     /// 趋势历史：一直采样，展开时折线图随时有数据可画
     let trendRecorder = TrendRecorder()
 
-    private enum Keys {
-        static let alwaysOnTop = "alwaysOnTop"
-        static let opacity = "opacity"
-        static let showProcesses = "showProcesses"
-        static let trendWindow = "trendWindow"
-        static let refreshInterval = "refreshInterval"
-        static let cpuShowsCores = "cpuShowsCores"
-        static let hudStyle = "hudStyle"
-        static let locksThumbnail = "locksThumbnail"
-        static let originX = "panelOriginX"
-        static let originY = "panelOriginY"
-    }
-
-    init() {
-        defaults.register(defaults: [
-            Keys.alwaysOnTop: true,
-            Keys.opacity: 1.0,
-            Keys.showProcesses: true,
-            Keys.refreshInterval: 1.0,
-            Keys.trendWindow: 10.0,
-            Keys.cpuShowsCores: true,
-            Keys.hudStyle: HUDStyle.bar.rawValue
-        ])
-        alwaysOnTop = defaults.bool(forKey: Keys.alwaysOnTop)
-        opacity = defaults.double(forKey: Keys.opacity)
-        showProcesses = defaults.bool(forKey: Keys.showProcesses)
-        trendWindow = defaults.double(forKey: Keys.trendWindow)
-        refreshInterval = defaults.double(forKey: Keys.refreshInterval)
-        cpuShowsCores = defaults.bool(forKey: Keys.cpuShowsCores)
-        hudStyle = HUDStyle(rawValue: defaults.string(forKey: Keys.hudStyle) ?? "") ?? .bar
-        locksThumbnail = defaults.bool(forKey: Keys.locksThumbnail)
-        launchAtLogin = SMAppService.mainApp.status == .enabled
-    }
-
     deinit {
         timer?.invalidate()
     }
 
-    /// 进程列表条数
-    static let processLimit = 5
-
     private lazy var menuController = HUDMenuController(vm: self)
+
+    /// 进程排行在串行队列上跑：采样器记着上一次的计数，不能并发用
+    private let processQueue = DispatchQueue(label: "com.xyy.memorymoni.processes", qos: .utility)
+    private let processSampler = ProcessSampler()
+
+    /// 网络排行多久取一次数据：每次取数约 1.4 核·秒
+    static let networkSampleInterval: TimeInterval = 5
+    /// 网络排行单独一条串行队列：取数要跑一秒，不能挡住内存、CPU、磁盘的扫描
+    private let networkQueue = DispatchQueue(label: "com.xyy.memorymoni.network", qos: .utility)
+    private let networkProcessSampler = NetworkProcessSampler()
+    private var networkTimer: Timer?
 
     /// 弹出原生右键菜单
     func popUpMenu() {
         menuController.popUp()
     }
 
+    /// 点一张图：没选中就选中它，再点一次已选中的就取消（列表收起）
+    func toggleProcessMetric(_ metric: ProcessSampler.Metric) {
+        processMetric = processMetric == metric ? nil : metric
+    }
+
+    /// 把两种外观的详细页宽度恢复成默认值
+    func resetDetailWidth() {
+        ringDetailWidth = HUDMetrics.detailWidth
+        barDetailWidth = HUDMetrics.barWidth
+    }
+
     func start() {
         refresh()
-        if showProcesses { sampleProcesses() }
+        if processMetric != nil { sampleProcesses() }
         trendRecorder.start()
         scheduleTimer()
+        updateNetworkSampling()
     }
 
     // MARK: - 悬停展开
@@ -211,7 +228,7 @@ final class MemoryViewModel: ObservableObject {
 
     /// 鼠标进入/离开悬浮窗：短暂延迟后展开/收起，避免边缘抖动
     func setHover(_ hovering: Bool) {
-        guard !isDragging, !isLocked else { return }
+        guard !isDragging, !isLocked, !isResizing else { return }
         // 锁定缩略图：鼠标移上来不展开，移开照常收起
         if hovering, locksThumbnail { return }
         cancelHover()
@@ -252,6 +269,8 @@ final class MemoryViewModel: ObservableObject {
     }
 
     private func refresh() {
+        // 拖动窗口期间不刷新：界面重排会干扰拖动，拖完再补一次
+        guard !isDragging else { return }
         stats = MemorySampler.sample()
         network = networkSampler.sample()
         system = systemSampler.sample()
@@ -259,16 +278,60 @@ final class MemoryViewModel: ObservableObject {
         tick += 1
 
         let processEvery = max(1, Int((3.0 / max(0.5, refreshInterval)).rounded()))
-        if showProcesses, tick % processEvery == 0 {
+        if processMetric != nil, processMetric != .network, tick % processEvery == 0 {
             sampleProcesses()
         }
     }
 
-    func sampleProcesses() {
-        DispatchQueue.global(qos: .utility).async { [weak self] in
-            let raw = ProcessSampler.top(limit: Self.processLimit)
+    /// 立刻刷新一次：拖动结束后补上拖动期间跳过的刷新
+    func refreshNow() {
+        refresh()
+        updateNetworkSampling()
+    }
+
+    /// 网络排行只在显示时才取数：选中网络卡片且面板展开时每 5 秒跑一次 nettop，否则停掉
+    private func updateNetworkSampling() {
+        let active = processMetric == .network && isExpanded
+        if active {
+            guard networkTimer == nil else { return }
+            sampleNetworkProcesses()
+            let timer = Timer(timeInterval: Self.networkSampleInterval, repeats: true) { [weak self] _ in
+                self?.sampleNetworkProcesses()
+            }
+            RunLoop.main.add(timer, forMode: .common)
+            networkTimer = timer
+        } else {
+            networkTimer?.invalidate()
+            networkTimer = nil
+            networkQueue.async { [weak self] in
+                self?.networkProcessSampler.stop()
+            }
+        }
+    }
+
+    private func sampleNetworkProcesses() {
+        guard processMetric == .network, isExpanded, !isDragging else { return }
+        let limit = processLimit
+        networkQueue.async { [weak self] in
+            guard let self else { return }
+            let groups = Self.group(self.networkProcessSampler.top(), limit: limit)
             DispatchQueue.main.async {
-                self?.processes = MemoryViewModel.makeItems(from: raw)
+                guard !self.isDragging, self.processMetric == .network else { return }
+                self.processes = Self.makeItems(from: groups)
+            }
+        }
+    }
+
+    func sampleProcesses() {
+        guard let metric = processMetric, metric != .network else { return }
+        let limit = processLimit
+        processQueue.async { [weak self] in
+            guard let self else { return }
+            let groups = Self.group(self.processSampler.top(metric), limit: limit)
+            DispatchQueue.main.async {
+                // 拖动期间不换列表内容
+                guard !self.isDragging else { return }
+                self.processes = Self.makeItems(from: groups)
             }
         }
     }
@@ -276,7 +339,7 @@ final class MemoryViewModel: ObservableObject {
     /// 同步采样一次，供界面快照自测使用
     func loadSnapshotNow() {
         stats = MemorySampler.sample()
-        processes = Self.makeItems(from: ProcessSampler.top(limit: Self.processLimit))
+        processes = Self.makeItems(from: Self.group(processSampler.top(.memory), limit: processLimit))
         // 网速、CPU 占用与硬盘读写需要两个采样点，间隔 0.3 秒
         _ = networkSampler.sample()
         _ = systemSampler.sample()
@@ -295,42 +358,42 @@ final class MemoryViewModel: ObservableObject {
         trendRecorder.stop()
     }
 
-    private static func makeItems(from raw: [RawProcess]) -> [ProcItem] {
-        raw.map { item in
-            ProcItem(
-                pid: item.pid,
-                name: ProcessSampler.displayName(pid: item.pid, path: item.path),
-                footprint: item.footprint,
-                icon: ProcessSampler.icon(for: item.path)
-            )
-        }
-    }
-
-    // MARK: - 窗口位置
-
-    func savedAnchor() -> NSPoint? {
-        guard defaults.object(forKey: Keys.originX) != nil,
-              defaults.object(forKey: Keys.originY) != nil else { return nil }
-        return NSPoint(x: defaults.double(forKey: Keys.originX), y: defaults.double(forKey: Keys.originY))
-    }
-
-    func saveAnchor(_ point: NSPoint) {
-        defaults.set(point.x, forKey: Keys.originX)
-        defaults.set(point.y, forKey: Keys.originY)
-    }
-
-    // MARK: - 开机自启
-
-    private func applyLaunchAtLogin(_ enabled: Bool) -> Bool {
-        do {
-            if enabled {
-                try SMAppService.mainApp.register()
+    /// 按软件合并进程：同一个 .app 包里的进程算一行，数值相加。纯字符串和数值运算，可在后台线程调用
+    private static func group(_ raw: [RawProcess], limit: Int) -> [ProcessGroup] {
+        var order: [String] = []
+        var totals: [String: (value: Double, count: Int, iconPath: String?)] = [:]
+        for item in raw {
+            let software = ProcessSampler.software(pid: item.pid, path: item.path, fallback: item.name)
+            if var total = totals[software.name] {
+                total.value += item.value
+                total.count += 1
+                // 应用包的图标比可执行文件的更像样：组里只要有包路径就用它
+                if total.iconPath?.hasSuffix(".app") != true, software.iconPath?.hasSuffix(".app") == true {
+                    total.iconPath = software.iconPath
+                }
+                totals[software.name] = total
             } else {
-                try SMAppService.mainApp.unregister()
+                totals[software.name] = (item.value, 1, software.iconPath)
+                order.append(software.name)
             }
-            return true
-        } catch {
-            return false
+        }
+        var groups = order.map { name -> ProcessGroup in
+            let total = totals[name]!
+            return ProcessGroup(name: name, value: total.value, count: total.count, iconPath: total.iconPath)
+        }
+        // 数值相同的按名字排：列表条数固定，不会每次都换一批软件
+        groups.sort { $0.value != $1.value ? $0.value > $1.value : $0.name < $1.name }
+        return Array(groups.prefix(limit))
+    }
+
+    private static func makeItems(from groups: [ProcessGroup]) -> [ProcItem] {
+        groups.map { group in
+            ProcItem(
+                name: group.name,
+                value: group.value,
+                count: group.count,
+                icon: ProcessSampler.icon(for: group.iconPath)
+            )
         }
     }
 }

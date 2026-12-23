@@ -27,11 +27,122 @@ final class TrendSeries {
     }
 }
 
+/// 长时历史里的一个点：真实时间（Unix 秒）和聚合后的数值
+struct LongPoint {
+    let time: TimeInterval
+    let value: Double
+}
+
+/// 长时历史：每 2 秒聚合成一个点，保留 1 小时，按真实时间取窗口。
+/// 半小时、一小时窗口用它：点数少，画起来和 60 秒窗口一样轻；
+/// 带时间戳，睡眠或卡顿留下的空洞不会被画成假数据
+final class LongHistory {
+    /// 每个点的间隔
+    static let bucketInterval: TimeInterval = 2
+    /// 保留的点数：1 小时
+    static let capacity = 1800
+
+    /// 正在攒的一格
+    private struct Bucket {
+        var start: TimeInterval = 0
+        var last: TimeInterval = 0
+        var sum: Double = 0
+        var peak: Double = 0
+        var count: Int = 0
+    }
+
+    private var points: [TrendRecorder.Series: [LongPoint]] = [:]
+    private var buckets: [TrendRecorder.Series: Bucket] = [:]
+
+    /// 记一个采样：按时间归进当前格，格满 2 秒就结算成一个点
+    func record(series: TrendRecorder.Series, time: TimeInterval, value: Double) {
+        var bucket = buckets[series] ?? Bucket()
+        if bucket.count > 0, time - bucket.start >= Self.bucketInterval {
+            append(series: series, time: bucket.last, value: aggregate(series: series, bucket: bucket))
+            bucket = Bucket()
+        }
+        if bucket.count == 0 { bucket.start = time }
+        bucket.last = time
+        bucket.sum += value
+        bucket.peak = max(bucket.peak, value)
+        bucket.count += 1
+        buckets[series] = bucket
+    }
+
+    /// 最近 window 秒的点，从旧到新。按时间分格压到至多 maxPoints 个点：
+    /// 磁盘和网络取每格峰值，其余取平均；空格不补点，留在图上就是一段空洞。
+    /// 返回每个点的时间和数值
+    func values(for series: TrendRecorder.Series, window: TimeInterval, maxPoints: Int, now: TimeInterval) -> (times: [Double], values: [Double]) {
+        let cutoff = now - window
+        let recent = (points[series] ?? []).filter { $0.time >= cutoff }
+        guard !recent.isEmpty, maxPoints > 0 else { return ([], []) }
+
+        let span = window / Double(maxPoints)
+        let prefersPeak = series.prefersPeak
+        var times: [Double] = []
+        var values: [Double] = []
+        times.reserveCapacity(maxPoints)
+        values.reserveCapacity(maxPoints)
+
+        var index = -1
+        var sum: Double = 0
+        var peak: Double = 0
+        var count = 0
+        var last: TimeInterval = 0
+        for point in recent {
+            let slot = min(max(Int((point.time - cutoff) / span), 0), maxPoints - 1)
+            if slot != index {
+                if count > 0 {
+                    times.append(last)
+                    values.append(prefersPeak ? peak : sum / Double(count))
+                }
+                index = slot
+                sum = 0
+                peak = 0
+                count = 0
+            }
+            sum += point.value
+            peak = max(peak, point.value)
+            count += 1
+            last = point.time
+        }
+        if count > 0 {
+            times.append(last)
+            values.append(prefersPeak ? peak : sum / Double(count))
+        }
+        return (times, values)
+    }
+
+    private func append(series: TrendRecorder.Series, time: TimeInterval, value: Double) {
+        // 原地改字典里的数组：拷出来再写回会让每次追加都整段复制一遍
+        points[series, default: []].append(LongPoint(time: time, value: value))
+        if points[series]!.count > Self.capacity {
+            points[series]!.removeFirst()
+        }
+    }
+
+    private func aggregate(series: TrendRecorder.Series, bucket: Bucket) -> Double {
+        series.prefersPeak ? bucket.peak : bucket.sum / Double(bucket.count)
+    }
+}
+
+extension TrendRecorder.Series {
+    /// 长时历史里这一条是否取每格峰值：磁盘和网络有突发，取平均会被抹平
+    var prefersPeak: Bool {
+        switch self {
+        case .diskRead, .diskWrite, .netDown, .netUp: return true
+        case .memory, .cpu, .gpu: return false
+        }
+    }
+}
+
 /// 趋势记录：按固定间隔采样内存、CPU、GPU、磁盘读写与网速，存进环形缓冲。
 /// 界面仍然每秒刷新一次，这里只负责把点攒下来
 final class TrendRecorder {
     /// 采样间隔：越密，短窗口的折线越有形状
     static let sampleInterval: TimeInterval = 0.2
+    /// 快缓冲能覆盖的最长窗口：60 秒以内的窗口用它
+    static let fastWindow: TimeInterval = 60
     /// 最长窗口（60 秒）对应的点数
     static let capacity = 300
 
@@ -58,6 +169,12 @@ final class TrendRecorder {
     private let diskWrite = TrendSeries(capacity: capacity)
     private let netDown = TrendSeries(capacity: capacity)
     private let netUp = TrendSeries(capacity: capacity)
+
+    /// 长时历史：半小时、一小时窗口用
+    let longHistory = LongHistory()
+
+    /// 拖动窗口期间置为 true：各图表暂停重画，界面保持不动
+    var isPaused = false
 
     // 独立于界面显示用的那一套采样器：两边各自记基准，互不干扰
     private let systemSampler = SystemSampler()
@@ -86,20 +203,37 @@ final class TrendRecorder {
     }
 
     func sample() {
-        memory.append(Double(MemorySampler.sample().used))
+        sample(at: Date().timeIntervalSince1970)
+    }
+
+    /// 记一个时间点的采样：快缓冲和长时历史各记一份。时间由调用方给，自测时可以喂任意时刻
+    func sample(at time: TimeInterval) {
+        let memoryUsed = Double(MemorySampler.sample().used)
+        memory.append(memoryUsed)
+        longHistory.record(series: .memory, time: time, value: memoryUsed)
 
         let system = systemSampler.sample()
         coreUsage = system.coreUsage
-        cpu.append(system.cpuUsage ?? 0)
-        gpu.append(system.gpuUsage ?? 0)
+        let cpuUsage = system.cpuUsage ?? 0
+        let gpuUsage = system.gpuUsage ?? 0
+        cpu.append(cpuUsage)
+        gpu.append(gpuUsage)
+        longHistory.record(series: .cpu, time: time, value: cpuUsage)
+        longHistory.record(series: .gpu, time: time, value: gpuUsage)
 
         let disk = diskSampler.sample()
-        diskRead.append(disk?.read ?? 0)
-        diskWrite.append(disk?.write ?? 0)
+        let read = disk?.read ?? 0
+        let write = disk?.write ?? 0
+        diskRead.append(read)
+        diskWrite.append(write)
+        longHistory.record(series: .diskRead, time: time, value: read)
+        longHistory.record(series: .diskWrite, time: time, value: write)
 
         let network = networkSampler.sample()
         netDown.append(network.down)
         netUp.append(network.up)
+        longHistory.record(series: .netDown, time: time, value: network.down)
+        longHistory.record(series: .netUp, time: time, value: network.up)
     }
 
     /// 窗口时长对应的采样点数

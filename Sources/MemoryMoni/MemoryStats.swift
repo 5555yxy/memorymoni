@@ -56,6 +56,15 @@ enum ByteFormat {
         String(format: "%.1f GB", Double(bytes) / bytesPerGB)
     }
 
+    /// 显存这类小数值：不到 1 GB 时用 MB，保留一位小数
+    static func memory(_ bytes: UInt64) -> String {
+        let gigabytes = Double(bytes) / bytesPerGB
+        if gigabytes < 1 {
+            return String(format: "%.1f MB", Double(bytes) / 1_048_576)
+        }
+        return String(format: "%.1f GB", gigabytes)
+    }
+
     /// 不带单位的数值，保留一位小数
     static func number(_ bytes: UInt64) -> String {
         String(format: "%.1f", Double(bytes) / bytesPerGB)

@@ -66,7 +66,9 @@ enum HUDMetrics {
     /// 展开态圆环左边留给小锁的那一列
     static var lockColumn: CGFloat { lockSize + lockSpacing }
     /// 展开态内容宽度：小锁 + 圆环 + 图例
-    static var expandedWidth: CGFloat { lockColumn + ringSize + detailSpacing + detailWidth }
+    static var expandedWidth: CGFloat { contentWidth(detail: detailWidth) }
+    /// 详细页宽度可变时的展开态内容宽度：小锁 + 圆环 + 间隔 + 详细页
+    static func contentWidth(detail: CGFloat) -> CGFloat { lockColumn + ringSize + detailSpacing + detail }
 
     /// 横条面板：内容宽 149（展开面板内容宽度的一半），横条内容高 30
     static let barWidth: CGFloat = 149
@@ -89,7 +91,6 @@ struct HUDView: View {
                 ringLayout
             }
         }
-        .onHover(perform: handleHover)
     }
 
     /// 圆环面板：收起态是一颗圆球，展开时详情在圆环一侧，下面是趋势图和进程列表
@@ -124,9 +125,16 @@ struct HUDView: View {
                     .transition(.opacity)
             }
 
-            if vm.isExpanded, vm.showProcesses {
-                processSection
-                    .transition(.opacity)
+            if vm.isExpanded, vm.processMetric != nil || vm.showsGPUDetail {
+                Group {
+                    if vm.showsGPUDetail {
+                        GPUDetailPanel(stats: vm.system)
+                            .frame(width: HUDMetrics.contentWidth(detail: vm.ringDetailWidth))
+                    } else {
+                        processSection
+                    }
+                }
+                .transition(.opacity)
             }
         }
         .padding(HUDMetrics.padding)
@@ -180,7 +188,7 @@ struct HUDView: View {
                 }
             }
         }
-        .frame(width: HUDMetrics.detailWidth)
+        .frame(width: vm.ringDetailWidth)
     }
 
     // MARK: 进程
@@ -192,15 +200,15 @@ struct HUDView: View {
                     .font(.system(size: 10, weight: .semibold))
                     .foregroundStyle(.tertiary)
                 Spacer()
-                Text("内存")
+                Text(processMetricTitle(vm.processMetric ?? .memory))
                     .font(.system(size: 10))
                     .foregroundStyle(.tertiary)
             }
             ForEach(vm.processes) { process in
-                ProcessRow(process: process)
+                ProcessRow(process: process, metric: vm.processMetric ?? .memory)
             }
         }
-        .frame(width: HUDMetrics.expandedWidth)
+        .frame(width: HUDMetrics.contentWidth(detail: vm.ringDetailWidth))
     }
 
     // MARK: 趋势
@@ -217,20 +225,22 @@ struct HUDView: View {
                 range: 0...Double(max(vm.stats.total, 1)),
                 color: MemorySegment.app.color,
                 chartHeight: 36,
-                liveFormat: { ByteFormat.gb(UInt64($0)) }
+                liveFormat: { ByteFormat.gb(UInt64($0)) },
+                action: { vm.toggleProcessMetric(.memory) },
+                selected: vm.processMetric == .memory
             )
             HStack(spacing: 6) {
                 cpuCard
-                TrendCard(label: "GPU", value: percentText(vm.system.gpuUsage), recorder: vm.trendRecorder, series: .gpu, window: vm.trendWindow, range: 0...1, color: Palette.gpu, chartHeight: 18, liveFormat: { ByteFormat.percent($0) + "%" })
+                GPUTrendCard(vm: vm)
             }
-            DualTrendCard(label: "磁盘", upValue: rateText(vm.disk?.read), downValue: rateText(vm.disk?.write), recorder: vm.trendRecorder, upSeries: .diskRead, downSeries: .diskWrite, window: vm.trendWindow, upColor: Palette.diskRead, downColor: Palette.diskWrite, upPrefix: "读 ", downPrefix: "写 ")
-            DualTrendCard(label: "网络", upValue: rateText(vm.network.up), downValue: rateText(vm.network.down), recorder: vm.trendRecorder, upSeries: .netUp, downSeries: .netDown, window: vm.trendWindow, upColor: Palette.netUp, downColor: Palette.netDown)
+            DualTrendCard(label: "磁盘", upValue: rateText(vm.disk?.read), downValue: rateText(vm.disk?.write), recorder: vm.trendRecorder, upSeries: .diskRead, downSeries: .diskWrite, window: vm.trendWindow, upColor: Palette.diskRead, downColor: Palette.diskWrite, upPrefix: "读 ", downPrefix: "写 ", action: { vm.toggleProcessMetric(.disk) }, selected: vm.processMetric == .disk)
+            DualTrendCard(label: "网络", upValue: rateText(vm.network.up), downValue: rateText(vm.network.down), recorder: vm.trendRecorder, upSeries: .netUp, downSeries: .netDown, window: vm.trendWindow, upColor: Palette.netUp, downColor: Palette.netDown, action: { vm.toggleProcessMetric(.network) }, selected: vm.processMetric == .network)
         }
-        .frame(width: HUDMetrics.expandedWidth)
+        .frame(width: HUDMetrics.contentWidth(detail: vm.ringDetailWidth))
         .transition(.opacity)
     }
 
-    /// CPU 卡片：点击在「总占用」和「每个核心」之间切换
+    /// CPU 卡片：总占用或每个核心，由右键菜单切换
     private var cpuCard: some View {
         CPUTrendCard(vm: vm)
     }
@@ -239,11 +249,6 @@ struct HUDView: View {
         ratio.map { ByteFormat.percent($0) + "%" } ?? "—"
     }
 
-    // MARK: 悬停展开
-
-    private func handleHover(_ hovering: Bool) {
-        vm.setHover(hovering)
-    }
 }
 
 // MARK: - 横条面板
@@ -264,7 +269,8 @@ struct BarHUDView: View {
             }
         }
         .padding(HUDMetrics.padding)
-        .frame(width: HUDMetrics.barWindowWidth)
+        // 收起态窗口始终是横条那么宽：详细页调宽只影响展开态，缩略面板大小不变
+        .frame(width: vm.isExpanded ? max(HUDMetrics.barWindowWidth, vm.barDetailWidth + HUDMetrics.padding * 2) : HUDMetrics.barWindowWidth)
     }
 
     /// 收起态的横条
@@ -284,14 +290,15 @@ struct BarHUDView: View {
             MemoryBar(stats: vm.stats)
                 .frame(height: 8)
         }
-        .frame(width: HUDMetrics.barWidth, height: HUDMetrics.barHeight, alignment: .top)
+        // 展开时横条跟着详细页一起变宽；收起态始终是原来的宽度，缩略图大小不变
+        .frame(width: vm.isExpanded ? max(HUDMetrics.barWidth, vm.barDetailWidth) : HUDMetrics.barWidth, height: HUDMetrics.barHeight, alignment: .top)
     }
 
     /// 窄条详细页：内容比可用空间高时可滚动
     private var detailPage: some View {
         ScrollView(.vertical) {
             detailContent
-                .frame(width: HUDMetrics.barWidth, alignment: .leading)
+                .frame(width: vm.barDetailWidth, alignment: .leading)
                 .background(
                     GeometryReader { proxy in
                         Color.clear.preference(key: BarDetailHeightKey.self, value: proxy.size.height)
@@ -299,7 +306,7 @@ struct BarHUDView: View {
                 )
         }
         .scrollIndicators(.hidden)
-        .frame(width: HUDMetrics.barWidth, height: vm.barDetailHeight)
+        .frame(width: vm.barDetailWidth, height: vm.barDetailHeight)
         .onPreferenceChange(BarDetailHeightKey.self) { vm.setBarContentHeight($0) }
     }
 
@@ -333,15 +340,19 @@ struct BarHUDView: View {
                 range: 0...Double(max(vm.stats.total, 1)),
                 color: MemorySegment.app.color,
                 chartHeight: 36,
-                liveFormat: { ByteFormat.gb(UInt64($0)) }
+                liveFormat: { ByteFormat.gb(UInt64($0)) },
+                action: { vm.toggleProcessMetric(.memory) },
+                selected: vm.processMetric == .memory
             )
 
             CPUTrendCard(vm: vm)
-            TrendCard(label: "GPU", value: percentText(vm.system.gpuUsage), recorder: vm.trendRecorder, series: .gpu, window: vm.trendWindow, range: 0...1, color: Palette.gpu, chartHeight: 18, liveFormat: { ByteFormat.percent($0) + "%" })
-            DualTrendCard(label: "磁盘", upValue: rateText(vm.disk?.read), downValue: rateText(vm.disk?.write), recorder: vm.trendRecorder, upSeries: .diskRead, downSeries: .diskWrite, window: vm.trendWindow, upColor: Palette.diskRead, downColor: Palette.diskWrite, valueWidth: 54, valueSize: 8, upPrefix: "读 ", downPrefix: "写 ")
-            DualTrendCard(label: "网络", upValue: rateText(vm.network.up), downValue: rateText(vm.network.down), recorder: vm.trendRecorder, upSeries: .netUp, downSeries: .netDown, window: vm.trendWindow, upColor: Palette.netUp, downColor: Palette.netDown, valueWidth: 54, valueSize: 8)
+            GPUTrendCard(vm: vm)
+            DualTrendCard(label: "磁盘", upValue: rateText(vm.disk?.read), downValue: rateText(vm.disk?.write), recorder: vm.trendRecorder, upSeries: .diskRead, downSeries: .diskWrite, window: vm.trendWindow, upColor: Palette.diskRead, downColor: Palette.diskWrite, valueWidth: 54, valueSize: 8, upPrefix: "读 ", downPrefix: "写 ", action: { vm.toggleProcessMetric(.disk) }, selected: vm.processMetric == .disk, headerSpacing: 4)
+            DualTrendCard(label: "网络", upValue: rateText(vm.network.up), downValue: rateText(vm.network.down), recorder: vm.trendRecorder, upSeries: .netUp, downSeries: .netDown, window: vm.trendWindow, upColor: Palette.netUp, downColor: Palette.netDown, valueWidth: 54, valueSize: 8, action: { vm.toggleProcessMetric(.network) }, selected: vm.processMetric == .network, headerSpacing: 4)
 
-            if vm.showProcesses {
+            if vm.showsGPUDetail {
+                GPUDetailPanel(stats: vm.system)
+            } else if vm.processMetric != nil {
                 processList
             }
         }
@@ -354,12 +365,12 @@ struct BarHUDView: View {
                     .font(.system(size: 10, weight: .semibold))
                     .foregroundStyle(.tertiary)
                 Spacer()
-                Text("内存")
+                Text(processMetricTitle(vm.processMetric ?? .memory))
                     .font(.system(size: 10))
                     .foregroundStyle(.tertiary)
             }
             ForEach(vm.processes) { process in
-                ProcessRow(process: process)
+                ProcessRow(process: process, metric: vm.processMetric ?? .memory, compact: true)
             }
         }
     }
@@ -374,7 +385,17 @@ struct BarHUDView: View {
     }
 }
 
-/// CPU 卡片：点击在「总占用」和「每个核心」之间切换。圆环面板和横条面板共用
+/// 进程列表右侧的指标名
+private func processMetricTitle(_ metric: ProcessSampler.Metric) -> String {
+    switch metric {
+    case .memory: return "内存占用"
+    case .cpu: return "CPU 占用"
+    case .disk: return "磁盘读写"
+    case .network: return "网络占用"
+    }
+}
+
+/// CPU 卡片：显示总占用还是每个核心由右键菜单切换；点卡片把进程列表切到 CPU 排行。圆环面板和横条面板共用
 struct CPUTrendCard: View {
     @ObservedObject var vm: MemoryViewModel
 
@@ -389,9 +410,119 @@ struct CPUTrendCard: View {
             color: Palette.cpu,
             chartHeight: 18,
             liveFormat: { ByteFormat.percent($0) + "%" },
-            customChart: vm.cpuShowsCores ? AnyView(CoreBars(recorder: vm.trendRecorder)) : nil
+            customChart: vm.cpuShowsCores ? AnyView(CoreBars(recorder: vm.trendRecorder)) : nil,
+            action: { vm.toggleProcessMetric(.cpu) },
+            selected: vm.processMetric == .cpu
         )
-        .onTapGesture { vm.cpuShowsCores.toggle() }
+    }
+}
+
+/// GPU 卡片：点一下在底部显示或收起 GPU 详情。圆环面板和横条面板共用
+struct GPUTrendCard: View {
+    @ObservedObject var vm: MemoryViewModel
+
+    var body: some View {
+        TrendCard(
+            label: "GPU",
+            value: vm.system.gpuUsage.map { ByteFormat.percent($0) + "%" } ?? "—",
+            recorder: vm.trendRecorder,
+            series: .gpu,
+            window: vm.trendWindow,
+            range: 0...1,
+            color: Palette.gpu,
+            chartHeight: 18,
+            liveFormat: { ByteFormat.percent($0) + "%" },
+            action: { vm.showsGPUDetail.toggle() },
+            selected: vm.showsGPUDetail
+        )
+    }
+
+}
+
+/// GPU 详情：点 GPU 卡片后在底部显示。渲染器和分块器两个计算单元各自的利用率，以及显存已用 / 已分配
+struct GPUDetailPanel: View {
+    let stats: SystemStats
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            HStack {
+                Text("GPU 详情")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(.tertiary)
+                Spacer(minLength: 6)
+                Text(subtitle)
+                    .font(.system(size: 10))
+                    .foregroundStyle(.tertiary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+            }
+
+            meter("渲染", ratio: stats.gpuRenderer, text: percentText(stats.gpuRenderer))
+            meter("分块", ratio: stats.gpuTiler, text: percentText(stats.gpuTiler))
+            meter("显存", ratio: memoryRatio, text: memoryText)
+            meter("帧率", ratio: fpsRatio, text: fpsText)
+        }
+    }
+
+    /// 标题右边的说明：型号和启用的核心数，读不到的不写
+    private var subtitle: String {
+        var parts: [String] = []
+        if let model = stats.gpuModel, !model.isEmpty { parts.append(model) }
+        if let cores = stats.gpuCoreCount { parts.append("\(cores) 核") }
+        return parts.joined(separator: " · ")
+    }
+
+    private var memoryRatio: Double? {
+        guard let used = stats.gpuMemoryInUse, let allocated = stats.gpuMemoryAllocated, allocated > 0 else { return nil }
+        return Double(used) / Double(allocated)
+    }
+
+    private var memoryText: String {
+        guard let used = stats.gpuMemoryInUse else { return "—" }
+        return ByteFormat.memory(used)
+    }
+
+    /// 帧率条按每秒 120 帧满格
+    private var fpsRatio: Double? {
+        stats.fps.map { $0 / 120 }
+    }
+
+    private var fpsText: String {
+        guard let fps = stats.fps else { return "—" }
+        return String(format: "%.0f FPS", fps)
+    }
+
+    private func percentText(_ ratio: Double?) -> String {
+        guard let ratio else { return "—" }
+        return ByteFormat.percent(ratio) + "%"
+    }
+
+    /// 一行指标：左边名字，中间一条按比例填充的横条，右边数值
+    private func meter(_ name: String, ratio: Double?, text: String) -> some View {
+        HStack(spacing: 7) {
+            Text(name)
+                .font(.system(size: 10.5))
+                .foregroundStyle(.secondary)
+                .frame(width: 24, alignment: .leading)
+
+            GeometryReader { proxy in
+                ZStack(alignment: .leading) {
+                    Capsule()
+                        .fill(Palette.chartBackdrop)
+                    Capsule()
+                        .fill(Palette.gpu)
+                        .frame(width: proxy.size.width * min(max(ratio ?? 0, 0), 1))
+                }
+            }
+            .frame(height: 6)
+
+            Text(text)
+                .font(.system(size: 10.5, weight: .medium))
+                .monospacedDigit()
+                .lineLimit(1)
+                .frame(width: 76, alignment: .trailing)
+        }
+        .frame(height: 14)
     }
 }
 
@@ -681,6 +812,10 @@ struct TrendCard: View {
     var liveFormat: ((Double) -> String)?
     /// 给了就替换掉折线（例如每个核心的占用）；不给就画折线
     var customChart: AnyView?
+    /// 点了这张卡片要做什么（切换进程排行）；不给就不可点
+    var action: (() -> Void)?
+    /// 是不是当前排行依据：选中时底色加深，并用指标色描边
+    var selected: Bool = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 1) {
@@ -718,7 +853,14 @@ struct TrendCard: View {
         }
         .padding(.horizontal, 5)
         .padding(.vertical, 3)
-        .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 4))
+        .background(Color.primary.opacity(selected ? 0.10 : 0.06), in: RoundedRectangle(cornerRadius: 4))
+        .overlay(
+            RoundedRectangle(cornerRadius: 4)
+                .strokeBorder(color.opacity(selected ? 0.6 : 0), lineWidth: 1)
+        )
+        .contentShape(Rectangle())
+        // 没给动作就不挂手势：空手势会把点击吃掉，卡片外层的手势就收不到了
+        .gesture(action.map { handler in TapGesture().onEnded { handler() } })
     }
 }
 
@@ -759,6 +901,9 @@ private final class LiveValueView: NSView {
         fatalError("init(coder:) has not been implemented")
     }
 
+    /// 不参与点击命中：点数值区要落到卡片上
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
     deinit {
         timer?.invalidate()
     }
@@ -789,6 +934,31 @@ private final class LiveValueView: NSView {
     }
 }
 
+/// 一段折线及其填充：线从第一个点画到最后一个点，填充封到基线
+private func appendSegment(_ points: [CGPoint], baseline: CGFloat, line: CGMutablePath, area: CGMutablePath) {
+    guard let first = points.first, let last = points.last else { return }
+    line.move(to: first)
+    area.move(to: CGPoint(x: first.x, y: baseline))
+    area.addLine(to: first)
+    for point in points.dropFirst() {
+        line.addLine(to: point)
+        area.addLine(to: point)
+    }
+    area.addLine(to: CGPoint(x: last.x, y: baseline))
+    area.closeSubpath()
+}
+
+/// 长窗口里相邻两点间隔超过这个值就断开：正常间隔是一格（window / maxPoints），
+/// 空格或睡眠留下的空洞不该连成一条假直线
+private func longGapThreshold(window: TimeInterval, maxPoints: Int) -> TimeInterval {
+    window / Double(maxPoints) * 1.5 + LongHistory.bucketInterval
+}
+
+/// 长窗口里一个点落在图上的横向位置：0 是窗口左端（一小时前），1 是右端（现在）
+private func longPosition(time: TimeInterval, now: TimeInterval, window: TimeInterval) -> Double {
+    min(max((time - (now - window)) / window, 0), 1)
+}
+
 /// 折线用 CoreAnimation 画。视图自己按采样频率去读历史，
 /// 文字仍由界面每秒刷新，两边互不拖累
 private struct TrendChart: NSViewRepresentable {
@@ -815,12 +985,14 @@ private final class TrendChartView: NSView {
 
     private var recorder: TrendRecorder?
     private var series: TrendRecorder.Series = .cpu
+    private var trendWindow: TimeInterval = 10
     private var limit = 50
     private var range: ClosedRange<Double>?
     private var color = NSColor.systemBlue
     /// 自动量程的上限：峰值回落时慢慢跟着降，避免整条线上下乱跳
     private var smoothedUpper: Double = 0
     private var timer: Timer?
+    private var timerInterval: TimeInterval = 0
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -847,17 +1019,23 @@ private final class TrendChartView: NSView {
     func configure(recorder: TrendRecorder, series: TrendRecorder.Series, window: TimeInterval, range: ClosedRange<Double>?, color: Color) {
         self.recorder = recorder
         self.series = series
+        self.trendWindow = window
         self.limit = TrendRecorder.pointCount(for: window)
         self.range = range
         self.color = NSColor(color)
 
-        if timer == nil {
-            // 与采样同频：每采到一个点就重画一次
-            let timer = Timer(timeInterval: TrendRecorder.sampleInterval, repeats: true) { [weak self] _ in
+        // 短窗口与采样同频：每采到一个点就重画一次。
+        // 长窗口每 1 秒重画一次就够：长时历史每 2 秒才多一个点
+        let interval = window > TrendRecorder.fastWindow ? 1.0 : TrendRecorder.sampleInterval
+        if timer == nil || interval != timerInterval {
+            timer?.invalidate()
+            let timer = Timer(timeInterval: interval, repeats: true) { [weak self] _ in
+                guard self?.recorder?.isPaused != true else { return }
                 self?.apply()
             }
             RunLoop.main.add(timer, forMode: .common)
             self.timer = timer
+            timerInterval = interval
         }
         apply()
     }
@@ -871,8 +1049,26 @@ private final class TrendChartView: NSView {
         let inset: CGFloat = 1
         let width = bounds.width - inset * 2
         let height = bounds.height - inset * 2
-        let values = recorder?.values(for: series, limit: limit) ?? []
-        guard width > 1, height > 1, values.count >= 2 else {
+        guard width > 1, height > 1 else {
+            line.path = nil
+            area.path = nil
+            return
+        }
+
+        // 长窗口读长时历史：按真实时间定位，点数压到每 pt 约 2 个；
+        // 短窗口读 0.2 秒采样的快缓冲，按点数等距排
+        let long = trendWindow > TrendRecorder.fastWindow
+        let maxPoints = max(60, Int(width * 2))
+        let now = Date().timeIntervalSince1970
+        let times: [Double]
+        let values: [Double]
+        if long {
+            (times, values) = recorder?.longHistory.values(for: series, window: trendWindow, maxPoints: maxPoints, now: now) ?? ([], [])
+        } else {
+            times = []
+            values = recorder?.values(for: series, limit: limit) ?? []
+        }
+        guard values.count >= 2 else {
             line.path = nil
             area.path = nil
             return
@@ -892,23 +1088,31 @@ private final class TrendChartView: NSView {
             upper = max(smoothedUpper, 1)
         }
 
-        let path = CGMutablePath()
-        let step = width / CGFloat(values.count - 1)
+        let linePath = CGMutablePath()
+        let areaPath = CGMutablePath()
+        let gap = longGapThreshold(window: trendWindow, maxPoints: maxPoints)
+        var segment: [CGPoint] = []
+        var previousTime: TimeInterval = 0
         for (index, value) in values.enumerated() {
             let ratio = min(max((value - lower) / (upper - lower), 0), 1)
-            let point = CGPoint(x: inset + step * CGFloat(index), y: inset + height * CGFloat(ratio))
-            if index == 0 {
-                path.move(to: point)
-            } else {
-                path.addLine(to: point)
+            let position = long
+                ? longPosition(time: times[index], now: now, window: trendWindow)
+                : Double(index) / Double(values.count - 1)
+            let point = CGPoint(
+                x: inset + width * CGFloat(position),
+                y: inset + height * CGFloat(ratio)
+            )
+            if long {
+                // 相邻两点隔得太远（睡眠、卡顿留下的空洞）就断开，不连成假的直线
+                if index > 0, times[index] - previousTime > gap {
+                    appendSegment(segment, baseline: inset, line: linePath, area: areaPath)
+                    segment.removeAll(keepingCapacity: true)
+                }
+                previousTime = times[index]
             }
+            segment.append(point)
         }
-
-        let fillPath = CGMutablePath()
-        fillPath.addPath(path)
-        fillPath.addLine(to: CGPoint(x: inset + width, y: inset))
-        fillPath.addLine(to: CGPoint(x: inset, y: inset))
-        fillPath.closeSubpath()
+        appendSegment(segment, baseline: inset, line: linePath, area: areaPath)
 
         var stroke: CGColor?
         var fill: CGColor?
@@ -921,9 +1125,9 @@ private final class TrendChartView: NSView {
         CATransaction.setDisableActions(true)
         line.frame = bounds
         area.frame = bounds
-        line.path = path
+        line.path = linePath
         line.strokeColor = stroke
-        area.path = fillPath
+        area.path = areaPath
         area.fillColor = fill
         CATransaction.commit()
     }
@@ -957,10 +1161,16 @@ struct DualTrendCard: View {
     /// 两个数值前的前缀：默认箭头，磁盘用「读」「写」
     var upPrefix: String = "↑ "
     var downPrefix: String = "↓ "
+    /// 点了这张卡片要做什么（切换进程排行）；不给就不可点
+    var action: (() -> Void)?
+    /// 是不是当前排行依据：选中时底色加深，并用指标色描边
+    var selected: Bool = false
+    /// 表头各项之间的间隔：窄栏里收紧一点，卡片才不会被详细页裁掉右边
+    var headerSpacing: CGFloat = 6
 
     var body: some View {
         VStack(alignment: .leading, spacing: 1) {
-            HStack(spacing: 6) {
+            HStack(spacing: headerSpacing) {
                 Text(label)
                     .font(.system(size: 8, weight: .medium))
                     .foregroundStyle(.secondary)
@@ -980,7 +1190,14 @@ struct DualTrendCard: View {
         }
         .padding(.horizontal, 5)
         .padding(.vertical, 3)
-        .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 4))
+        .background(Color.primary.opacity(selected ? 0.10 : 0.06), in: RoundedRectangle(cornerRadius: 4))
+        .overlay(
+            RoundedRectangle(cornerRadius: 4)
+                .strokeBorder(upColor.opacity(selected ? 0.6 : 0), lineWidth: 1)
+        )
+        .contentShape(Rectangle())
+        // 没给动作就不挂手势：空手势会把点击吃掉，卡片外层的手势就收不到了
+        .gesture(action.map { handler in TapGesture().onEnded { handler() } })
     }
 
     /// 数值固定在块的左边缘：位数变化时前缀不跟着跳
@@ -1025,6 +1242,7 @@ private final class DualTrendChartView: NSView {
     private var recorder: TrendRecorder?
     private var upSeries: TrendRecorder.Series = .diskRead
     private var downSeries: TrendRecorder.Series = .diskWrite
+    private var trendWindow: TimeInterval = 10
     private var limit = 50
     private var upColor = NSColor.systemOrange
     private var downColor = NSColor.systemPink
@@ -1032,6 +1250,7 @@ private final class DualTrendChartView: NSView {
     private var upUpper: Double = 0
     private var downUpper: Double = 0
     private var timer: Timer?
+    private var timerInterval: TimeInterval = 0
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -1065,17 +1284,23 @@ private final class DualTrendChartView: NSView {
         self.recorder = recorder
         self.upSeries = up
         self.downSeries = down
+        self.trendWindow = window
         self.limit = TrendRecorder.pointCount(for: window)
         self.upColor = NSColor(upColor)
         self.downColor = NSColor(downColor)
 
-        if timer == nil {
-            // 与采样同频：每采到一个点就重画一次
-            let timer = Timer(timeInterval: TrendRecorder.sampleInterval, repeats: true) { [weak self] _ in
+        // 短窗口与采样同频：每采到一个点就重画一次。
+        // 长窗口每 1 秒重画一次就够：长时历史每 2 秒才多一个点
+        let interval = window > TrendRecorder.fastWindow ? 1.0 : TrendRecorder.sampleInterval
+        if timer == nil || interval != timerInterval {
+            timer?.invalidate()
+            let timer = Timer(timeInterval: interval, repeats: true) { [weak self] _ in
+                guard self?.recorder?.isPaused != true else { return }
                 self?.apply()
             }
             RunLoop.main.add(timer, forMode: .common)
             self.timer = timer
+            timerInterval = interval
         }
         apply()
     }
@@ -1092,36 +1317,59 @@ private final class DualTrendChartView: NSView {
         guard width > 1, half > 1 else { return }
         let middle = bounds.midY
 
-        let upValues = recorder?.values(for: upSeries, limit: limit) ?? []
-        let downValues = recorder?.values(for: downSeries, limit: limit) ?? []
+        // 长窗口读长时历史：按真实时间定位，点数压到每 pt 约 2 个；
+        // 短窗口读 0.2 秒采样的快缓冲，按点数等距排
+        let long = trendWindow > TrendRecorder.fastWindow
+        let maxPoints = max(60, Int(width * 2))
+        let now = Date().timeIntervalSince1970
+        let upData: (times: [Double], values: [Double])
+        let downData: (times: [Double], values: [Double])
+        if long {
+            upData = recorder?.longHistory.values(for: upSeries, window: trendWindow, maxPoints: maxPoints, now: now) ?? ([], [])
+            downData = recorder?.longHistory.values(for: downSeries, window: trendWindow, maxPoints: maxPoints, now: now) ?? ([], [])
+        } else {
+            upData = ([], recorder?.values(for: upSeries, limit: limit) ?? [])
+            downData = ([], recorder?.values(for: downSeries, limit: limit) ?? [])
+        }
         // 两条线各自按自己的峰值缩放，最少 1 KB/s：
         // 读和写的量级常常差很多，共用量程的话小的那条会贴在中线上
-        upUpper = max(max(upValues.max() ?? 0, 1024), upUpper * 0.92)
-        downUpper = max(max(downValues.max() ?? 0, 1024), downUpper * 0.92)
+        upUpper = max(max(upData.values.max() ?? 0, 1024), upUpper * 0.92)
+        downUpper = max(max(downData.values.max() ?? 0, 1024), downUpper * 0.92)
 
-        func paths(_ values: [Double], upper: Double, upward: Bool) -> (line: CGPath, area: CGPath)? {
+        let gap = longGapThreshold(window: trendWindow, maxPoints: maxPoints)
+
+        func paths(_ data: (times: [Double], values: [Double]), upper: Double, upward: Bool) -> (line: CGPath, area: CGPath)? {
+            let values = data.values
             guard values.count >= 2 else { return nil }
             let line = CGMutablePath()
-            let step = width / CGFloat(values.count - 1)
+            let area = CGMutablePath()
+            var segment: [CGPoint] = []
+            var previousTime: TimeInterval = 0
             for (index, value) in values.enumerated() {
                 let ratio = CGFloat(min(max(value / max(upper, 1), 0), 1))
-                let point = CGPoint(x: inset + step * CGFloat(index), y: upward ? middle + half * ratio : middle - half * ratio)
-                if index == 0 {
-                    line.move(to: point)
-                } else {
-                    line.addLine(to: point)
+                let position = long
+                    ? longPosition(time: data.times[index], now: now, window: trendWindow)
+                    : Double(index) / Double(values.count - 1)
+                let point = CGPoint(
+                    x: inset + width * CGFloat(position),
+                    y: upward ? middle + half * ratio : middle - half * ratio
+                )
+                if long {
+                    // 相邻两点隔得太远（睡眠、卡顿留下的空洞）就断开，不连成假的直线
+                    if index > 0, data.times[index] - previousTime > gap {
+                        appendSegment(segment, baseline: middle, line: line, area: area)
+                        segment.removeAll(keepingCapacity: true)
+                    }
+                    previousTime = data.times[index]
                 }
+                segment.append(point)
             }
-            let area = CGMutablePath()
-            area.addPath(line)
-            area.addLine(to: CGPoint(x: inset + width, y: middle))
-            area.addLine(to: CGPoint(x: inset, y: middle))
-            area.closeSubpath()
+            appendSegment(segment, baseline: middle, line: line, area: area)
             return (line, area)
         }
 
-        let up = paths(upValues, upper: upUpper, upward: true)
-        let down = paths(downValues, upper: downUpper, upward: false)
+        let up = paths(upData, upper: upUpper, upward: true)
+        let down = paths(downData, upper: downUpper, upward: false)
 
         var upStroke: CGColor?
         var upFill: CGColor?
@@ -1203,6 +1451,9 @@ private final class CoreBarsView: NSView {
         fatalError("init(coder:) has not been implemented")
     }
 
+    /// 不参与点击命中：P / E 字母标签会把点击截走，点图表区要落到卡片上
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
     deinit {
         timer?.invalidate()
     }
@@ -1211,6 +1462,7 @@ private final class CoreBarsView: NSView {
         self.recorder = recorder
         if timer == nil {
             let timer = Timer(timeInterval: TrendRecorder.sampleInterval, repeats: true) { [weak self] _ in
+                guard self?.recorder?.isPaused != true else { return }
                 self?.apply()
             }
             RunLoop.main.add(timer, forMode: .common)
@@ -1383,6 +1635,19 @@ struct PressurePill: View {
 
 struct ProcessRow: View {
     let process: ProcItem
+    /// 排行依据：决定数值怎么显示
+    let metric: ProcessSampler.Metric
+    /// 窄面板：进程数放到数值下面一行，名称才放得下
+    var compact: Bool = false
+
+    /// 数值文字：内存用 GB，CPU 用百分比，磁盘用速率
+    private var valueText: String {
+        switch metric {
+        case .memory: return ByteFormat.gb(UInt64(max(process.value, 0)))
+        case .cpu: return String(format: "%.1f%%", process.value)
+        case .disk, .network: return ByteFormat.rateValue(process.value) + " " + ByteFormat.rateUnit(process.value)
+        }
+    }
 
     var body: some View {
         HStack(spacing: 7) {
@@ -1405,11 +1670,31 @@ struct ProcessRow: View {
 
             Spacer(minLength: 6)
 
-            Text(ByteFormat.gb(process.footprint))
-                .font(.system(size: 11, weight: .medium))
-                .monospacedDigit()
-                .foregroundStyle(.secondary)
+            if compact {
+                VStack(alignment: .trailing, spacing: -1) {
+                    valueLabel
+                    if process.count > 1 { countLabel(size: 8) }
+                }
+            } else {
+                // 合并了多个进程时标出个数
+                if process.count > 1 { countLabel(size: 10) }
+                valueLabel
+            }
         }
         .frame(height: 20)
+    }
+
+    private var valueLabel: some View {
+        Text(valueText)
+            .font(.system(size: 11, weight: .medium))
+            .monospacedDigit()
+            .foregroundStyle(.secondary)
+    }
+
+    private func countLabel(size: CGFloat) -> some View {
+        Text("×\(process.count)")
+            .font(.system(size: size))
+            .monospacedDigit()
+            .foregroundStyle(.tertiary)
     }
 }
