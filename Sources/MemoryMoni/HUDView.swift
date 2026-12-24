@@ -1896,9 +1896,9 @@ private struct CoreBars: NSViewRepresentable {
 }
 
 private final class CoreBarsView: NSView {
-    private let trackLayer = CAShapeLayer()
-    private let performanceLayer = CAShapeLayer()
-    private let efficiencyLayer = CAShapeLayer()
+    /// 每个核心一对图层：槽位底色固定满高，柱子只变高度
+    private var trackLayers: [CALayer] = []
+    private var barLayers: [CALayer] = []
     private let performanceLabel = NSTextField(labelWithString: "P")
     private let efficiencyLabel = NSTextField(labelWithString: "E")
 
@@ -1914,10 +1914,6 @@ private final class CoreBarsView: NSView {
             label.textColor = .secondaryLabelColor
             label.alignment = .center
             addSubview(label)
-        }
-        for shape in [trackLayer, performanceLayer, efficiencyLayer] {
-            shape.strokeColor = nil
-            layer?.addSublayer(shape)
         }
     }
 
@@ -1961,7 +1957,8 @@ private final class CoreBarsView: NSView {
         // 没有能效核时不用区分，标签隐藏，核心从最左边开始
         let labelled = !efficiency.isEmpty
         let labelWidth: CGFloat = labelled ? 9 : 0
-        let gap: CGFloat = 2
+        // 间隙比柱子之间的粘连感重要：柱宽收窄、间隙加大，柱子之间才分明
+        let gap: CGFloat = 3
         let groupGap: CGFloat = labelled ? 3 : 0
         let slot = (width - labelWidth * 2 - groupGap) / CGFloat(max(performance.count + efficiency.count, 1))
         let barWidth = max(1.5, slot - gap)
@@ -1973,33 +1970,6 @@ private final class CoreBarsView: NSView {
         efficiencyLabel.frame = NSRect(x: 0, y: 0, width: labelWidth, height: height)
         performanceLabel.frame = NSRect(x: labelWidth + slot * CGFloat(efficiency.count) + groupGap, y: 0, width: labelWidth, height: height)
 
-        func rect(x: CGFloat, value: CGFloat) -> CGRect {
-            CGRect(x: x, y: 0, width: barWidth, height: height * value)
-        }
-        func rounded(_ rect: CGRect) -> CGPath {
-            CGPath(roundedRect: rect, cornerWidth: 1.5, cornerHeight: 1.5, transform: nil)
-        }
-
-        // 槽位底色：占用为 0 时也能看出有几个核心
-        let track = CGMutablePath()
-        for (ids, start) in [(performance, performanceStart), (efficiency, efficiencyStart)] {
-            for column in ids.indices {
-                track.addPath(rounded(rect(x: start + slot * CGFloat(column), value: 1)))
-            }
-        }
-
-        // 每根柱子都画出来（占用为 0 时高度为 0），路径结构固定，动画才能平滑过渡
-        let usage = recorder?.coreUsage ?? []
-        func bars(_ ids: [Int], start: CGFloat) -> CGPath? {
-            guard let last = ids.last, usage.count > last else { return nil }
-            let path = CGMutablePath()
-            for (column, id) in ids.enumerated() {
-                let value = CGFloat(min(max(usage[id], 0), 1))
-                path.addPath(rounded(rect(x: start + slot * CGFloat(column), value: value > 0 ? max(value, 1 / height) : 0)))
-            }
-            return path
-        }
-
         var trackColor: CGColor?
         var performanceColor: CGColor?
         var efficiencyColor: CGColor?
@@ -2009,28 +1979,63 @@ private final class CoreBarsView: NSView {
             efficiencyColor = NSColor(Palette.coreEfficiency).cgColor
         }
 
-        update(trackLayer, path: track, color: trackColor, animated: false)
-        update(performanceLayer, path: bars(performance, start: performanceStart), color: performanceColor)
-        update(efficiencyLayer, path: bars(efficiency, start: efficiencyStart), color: efficiencyColor)
-    }
+        // 能效核在前、性能核在后，一行排开；核心数变化时图层不够就补、多余的隐藏
+        let usage = recorder?.coreUsage ?? []
+        var columns: [(x: CGFloat, value: Double, color: CGColor?)] = []
+        for (column, id) in efficiency.enumerated() {
+            let value = usage.indices.contains(id) ? min(max(usage[id], 0), 1) : 0
+            columns.append((efficiencyStart + slot * CGFloat(column), value, efficiencyColor))
+        }
+        for (column, id) in performance.enumerated() {
+            let value = usage.indices.contains(id) ? min(max(usage[id], 0), 1) : 0
+            columns.append((performanceStart + slot * CGFloat(column), value, performanceColor))
+        }
+        ensureLayers(count: columns.count)
 
-    private func update(_ shape: CAShapeLayer, path: CGPath?, color: CGColor?, animated: Bool = true) {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        shape.frame = bounds
-        shape.fillColor = color
+        for (index, column) in columns.enumerated() {
+            let track = trackLayers[index]
+            track.frame = CGRect(x: column.x, y: 0, width: barWidth, height: height)
+            track.backgroundColor = trackColor
 
-        if animated, let path, let from = shape.presentation()?.path ?? shape.path {
-            let animation = CABasicAnimation(keyPath: "path")
-            animation.fromValue = from
-            animation.toValue = path
-            animation.duration = 0.18
-            animation.timingFunction = CAMediaTimingFunction(name: .easeOut)
-            shape.add(animation, forKey: "path")
+            let bar = barLayers[index]
+            let barHeight = column.value > 0 ? max(height * CGFloat(column.value), 1) : 0
+            // 只动画高度：图层是纯色直角矩形，不像缩放整条路径那样把形状压变形
+            if let current = bar.presentation()?.bounds.height {
+                let animation = CABasicAnimation(keyPath: "bounds.size.height")
+                animation.fromValue = current
+                animation.toValue = barHeight
+                animation.duration = 0.18
+                animation.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                bar.add(animation, forKey: "height")
+            }
+            bar.frame = CGRect(x: column.x, y: 0, width: barWidth, height: barHeight)
+            bar.backgroundColor = column.color
         }
-        shape.path = path
         CATransaction.commit()
     }
+
+    /// 图层不够就补一对新的（槽位 + 柱子），多余的隐藏起来
+    private func ensureLayers(count: Int) {
+        while trackLayers.count < count {
+            // 直角矩形：不用圆角，也不用裁切
+            let track = CALayer()
+            layer?.addSublayer(track)
+            trackLayers.append(track)
+
+            let bar = CALayer()
+            // 锚点放在底边中心：动画高度时柱子往上长，底部不动
+            bar.anchorPoint = CGPoint(x: 0.5, y: 0)
+            layer?.addSublayer(bar)
+            barLayers.append(bar)
+        }
+        for index in 0..<trackLayers.count {
+            trackLayers[index].isHidden = index >= count
+            barLayers[index].isHidden = index >= count
+        }
+    }
+
 }
 
 // MARK: - 图例项
