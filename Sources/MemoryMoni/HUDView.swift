@@ -44,6 +44,10 @@ enum Palette {
     static let netUp = Color(nsColor: .systemGreen)
     /// 每核心视图里能效核的柱子
     static let coreEfficiency = Color(nsColor: .systemGreen)
+    /// 风扇转速曲线：用内存曲线换下来的蓝色
+    static let fan = MemorySegment.app.color
+    /// 整机功耗曲线
+    static let power = Color(nsColor: .systemYellow)
     /// 所有趋势图区域的底色：稍深的灰，占比更容易看清，各卡片保持一致
     static let chartBackdrop = Color.black.opacity(0.07)
 }
@@ -180,13 +184,11 @@ struct HUDView: View {
                     LegendItem(color: MemorySegment.app.color, name: "应用", value: ByteFormat.gb(vm.stats.app))
                     LegendItem(color: MemorySegment.compressed.color, name: "压缩", value: ByteFormat.gb(vm.stats.compressed))
                     LegendItem(color: MemorySegment.free.color, name: "空闲", value: ByteFormat.gb(vm.stats.free))
-                    LegendItem(color: .clear, name: "功耗", value: powerText)
                 }
                 VStack(alignment: .leading, spacing: 3) {
                     LegendItem(color: MemorySegment.wired.color, name: "联动", value: ByteFormat.gb(vm.stats.wired))
                     LegendItem(color: MemorySegment.cached.color, name: "缓存", value: ByteFormat.gb(vm.stats.cached))
                     LegendItem(color: .clear, name: "交换区", value: ByteFormat.gb(vm.stats.swapUsed))
-                    LegendItem(color: .clear, name: "风扇", value: fanText)
                 }
             }
         }
@@ -225,12 +227,18 @@ struct HUDView: View {
                 series: .memory,
                 window: vm.trendWindow,
                 range: 0...Double(max(vm.stats.total, 1)),
-                color: MemorySegment.app.color,
+                color: MemorySegment.compressed.color,
                 chartHeight: 36,
                 liveFormat: { ByteFormat.gb(UInt64($0)) },
+                bands: [
+                    TrendBand(value: Double(vm.stats.app), color: MemorySegment.app.nsColor),
+                    TrendBand(value: Double(vm.stats.wired), color: MemorySegment.wired.nsColor),
+                    TrendBand(value: Double(vm.stats.compressed), color: MemorySegment.compressed.nsColor)
+                ],
                 action: { vm.toggleProcessMetric(.memory) },
                 selected: vm.processMetric == .memory
             )
+            FanPowerCard(fanValue: fanText, powerValue: powerText, recorder: vm.trendRecorder, window: vm.trendWindow)
             HStack(spacing: 6) {
                 cpuCard
                 GPUTrendCard(vm: vm)
@@ -341,23 +349,6 @@ struct BarHUDView: View {
                 LegendItem(color: MemorySegment.cached.color, name: "缓存", value: ByteFormat.gb(vm.stats.cached))
                 LegendItem(color: MemorySegment.free.color, name: "空闲", value: ByteFormat.gb(vm.stats.free))
                 LegendItem(color: .clear, name: "交换区", value: ByteFormat.gb(vm.stats.swapUsed))
-                // 窄面板放不下两行：风扇和功耗并排一行
-                HStack(spacing: 6) {
-                    Text("风扇")
-                        .font(.system(size: 10.5))
-                        .foregroundStyle(.secondary)
-                    Text(fanText)
-                        .font(.system(size: 10.5, weight: .medium))
-                        .monospacedDigit()
-                    Spacer(minLength: 4)
-                    Text("功耗")
-                        .font(.system(size: 10.5))
-                        .foregroundStyle(.secondary)
-                    Text(powerText)
-                        .font(.system(size: 10.5, weight: .medium))
-                        .monospacedDigit()
-                }
-                .frame(height: 15)
             }
 
             TrendCard(
@@ -367,13 +358,19 @@ struct BarHUDView: View {
                 series: .memory,
                 window: vm.trendWindow,
                 range: 0...Double(max(vm.stats.total, 1)),
-                color: MemorySegment.app.color,
+                color: MemorySegment.compressed.color,
                 chartHeight: 36,
                 liveFormat: { ByteFormat.gb(UInt64($0)) },
+                bands: [
+                    TrendBand(value: Double(vm.stats.app), color: MemorySegment.app.nsColor),
+                    TrendBand(value: Double(vm.stats.wired), color: MemorySegment.wired.nsColor),
+                    TrendBand(value: Double(vm.stats.compressed), color: MemorySegment.compressed.nsColor)
+                ],
                 action: { vm.toggleProcessMetric(.memory) },
                 selected: vm.processMetric == .memory
             )
 
+            FanPowerCard(fanValue: fanText, powerValue: powerText, recorder: vm.trendRecorder, window: vm.trendWindow)
             CPUTrendCard(vm: vm)
             GPUTrendCard(vm: vm)
             DualTrendCard(label: "磁盘", upValue: rateText(vm.disk?.read), downValue: rateText(vm.disk?.write), recorder: vm.trendRecorder, upSeries: .diskRead, downSeries: .diskWrite, window: vm.trendWindow, upColor: Palette.diskRead, downColor: Palette.diskWrite, valueWidth: 54, valueSize: 8, upPrefix: "读 ", downPrefix: "写 ", action: { vm.toggleProcessMetric(.disk) }, selected: vm.processMetric == .disk, headerSpacing: 4)
@@ -874,6 +871,8 @@ struct TrendCard: View {
     var liveFormat: ((Double) -> String)?
     /// 给了就替换掉折线（例如每个核心的占用）；不给就画折线
     var customChart: AnyView?
+    /// 背景分层：给了就按从下到上的顺序画色块（内存图用），不给就画曲线下方的浅色填充
+    var bands: [TrendBand] = []
     /// 点了这张卡片要做什么（切换进程排行）；不给就不可点
     var action: (() -> Void)?
     /// 是不是当前排行依据：选中时底色加深，并用指标色描边
@@ -882,9 +881,15 @@ struct TrendCard: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 1) {
             HStack(spacing: 2) {
-                Text(label)
-                    .font(.system(size: 8, weight: .medium))
-                    .foregroundStyle(.secondary)
+                // 标题前的小圆点：和曲线同色，和风扇、功耗卡片保持一致
+                HStack(spacing: 3) {
+                    Circle()
+                        .fill(color)
+                        .frame(width: 5, height: 5)
+                    Text(label)
+                        .font(.system(size: 8, weight: .medium))
+                        .foregroundStyle(.secondary)
+                }
                 Spacer(minLength: 2)
                 if let liveFormat {
                     LiveValue(recorder: recorder, series: series, format: liveFormat)
@@ -905,7 +910,7 @@ struct TrendCard: View {
                             .fill(Palette.chartBackdrop)
                     )
             } else {
-                TrendChart(recorder: recorder, series: series, window: window, range: range, color: color)
+                TrendChart(recorder: recorder, series: series, window: window, range: range, color: color, bands: bands)
                     .frame(height: chartHeight)
                     .background(
                         RoundedRectangle(cornerRadius: 3)
@@ -996,6 +1001,12 @@ private final class LiveValueView: NSView {
     }
 }
 
+/// 趋势图背景里的一段：数值和颜色，按从下到上的顺序排
+struct TrendBand {
+    let value: Double
+    let color: NSColor
+}
+
 /// 一段折线及其填充：线从第一个点画到最后一个点，填充封到基线
 private func appendSegment(_ points: [CGPoint], baseline: CGFloat, line: CGMutablePath, area: CGMutablePath) {
     guard let first = points.first, let last = points.last else { return }
@@ -1029,21 +1040,26 @@ private struct TrendChart: NSViewRepresentable {
     let window: TimeInterval
     let range: ClosedRange<Double>?
     let color: Color
+    /// 背景分层：给了就画色块，不给就画曲线下方的浅色填充
+    var bands: [TrendBand] = []
 
     func makeNSView(context: Context) -> TrendChartView {
         let view = TrendChartView()
-        view.configure(recorder: recorder, series: series, window: window, range: range, color: color)
+        view.configure(recorder: recorder, series: series, window: window, range: range, color: color, bands: bands)
         return view
     }
 
     func updateNSView(_ view: TrendChartView, context: Context) {
-        view.configure(recorder: recorder, series: series, window: window, range: range, color: color)
+        view.configure(recorder: recorder, series: series, window: window, range: range, color: color, bands: bands)
     }
 }
 
 private final class TrendChartView: NSView {
     private let line = CAShapeLayer()
     private let area = CAShapeLayer()
+    /// 背景分层用的色块：最多三段（内存图的应用 / 联动 / 压缩）
+    private let bandLayers = [CAShapeLayer(), CAShapeLayer(), CAShapeLayer()]
+    private var bands: [TrendBand] = []
 
     private var recorder: TrendRecorder?
     private var series: TrendRecorder.Series = .cpu
@@ -1063,6 +1079,12 @@ private final class TrendChartView: NSView {
         area.strokeColor = nil
         layer?.addSublayer(area)
 
+        // 背景分层的色块垫在折线下面
+        for shape in bandLayers {
+            shape.strokeColor = nil
+            layer?.addSublayer(shape)
+        }
+
         line.fillColor = nil
         line.lineWidth = 1.25
         line.lineJoin = .round
@@ -1078,13 +1100,14 @@ private final class TrendChartView: NSView {
         timer?.invalidate()
     }
 
-    func configure(recorder: TrendRecorder, series: TrendRecorder.Series, window: TimeInterval, range: ClosedRange<Double>?, color: Color) {
+    func configure(recorder: TrendRecorder, series: TrendRecorder.Series, window: TimeInterval, range: ClosedRange<Double>?, color: Color, bands: [TrendBand]) {
         self.recorder = recorder
         self.series = series
         self.trendWindow = window
         self.limit = TrendRecorder.pointCount(for: window)
         self.range = range
         self.color = NSColor(color)
+        self.bands = bands
 
         // 短窗口与采样同频：每采到一个点就重画一次。
         // 长窗口每 1 秒重画一次就够：长时历史每 2 秒才多一个点
@@ -1114,6 +1137,7 @@ private final class TrendChartView: NSView {
         guard width > 1, height > 1 else {
             line.path = nil
             area.path = nil
+            for shape in bandLayers { shape.path = nil }
             return
         }
 
@@ -1133,6 +1157,7 @@ private final class TrendChartView: NSView {
         guard values.count >= 2 else {
             line.path = nil
             area.path = nil
+            for shape in bandLayers { shape.path = nil }
             return
         }
 
@@ -1189,11 +1214,241 @@ private final class TrendChartView: NSView {
         area.frame = bounds
         line.path = linePath
         line.strokeColor = stroke
-        area.path = areaPath
-        area.fillColor = fill
+        if bands.isEmpty {
+            area.path = areaPath
+            area.fillColor = fill
+            for shape in bandLayers { shape.path = nil }
+        } else {
+            // 背景分层：从下到上按各段占比画色块，曲线以上（缓存、空闲）不画
+            area.path = nil
+            var y = inset
+            for (index, band) in bands.prefix(bandLayers.count).enumerated() {
+                let ratio = min(max((band.value - lower) / (upper - lower), 0), 1)
+                let bandHeight = height * CGFloat(ratio)
+                bandLayers[index].frame = bounds
+                bandLayers[index].path = CGPath(rect: CGRect(x: inset, y: y, width: width, height: bandHeight), transform: nil)
+                // 各段颜色压到 20% 透明度：比其它卡片的 10% 深一点，分层更容易看清
+                bandLayers[index].fillColor = band.color.withAlphaComponent(0.20).cgColor
+                y += bandHeight
+            }
+            for index in bands.count..<bandLayers.count {
+                bandLayers[index].path = nil
+            }
+        }
         CATransaction.commit()
     }
 }
+
+// MARK: - 风扇与功耗
+
+/// 风扇转速和整机功耗：同一个坐标系里的两条线，各自按上限换算成绝对高度
+struct FanPowerCard: View {
+    /// 两个数值的文字：由界面按刷新频率传进来
+    let fanValue: String
+    let powerValue: String
+    let recorder: TrendRecorder
+    let window: TimeInterval
+    /// 图表区高度：内存图的四分之三
+    var chartHeight: CGFloat = 27
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 1) {
+            HStack(spacing: 4) {
+                item(color: Palette.fan, name: "风扇", value: fanValue)
+                Spacer(minLength: 4)
+                item(color: Palette.power, name: "功耗", value: powerValue)
+            }
+
+            FanPowerChart(recorder: recorder, window: window)
+                .frame(height: chartHeight)
+                .background(
+                    RoundedRectangle(cornerRadius: 3)
+                        .fill(Palette.chartBackdrop)
+                )
+        }
+        .padding(.horizontal, 5)
+        .padding(.vertical, 3)
+        .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 4))
+    }
+
+    /// 一个色点加名称和数值
+    private func item(color: Color, name: String, value: String) -> some View {
+        HStack(spacing: 3) {
+            Circle()
+                .fill(color)
+                .frame(width: 5, height: 5)
+            Text(name)
+                .font(.system(size: 8, weight: .medium))
+                .foregroundStyle(.secondary)
+            Text(value)
+                .font(.system(size: 9, weight: .medium))
+                .monospacedDigit()
+                .lineLimit(1)
+        }
+    }
+}
+
+/// 风扇和功耗两条线画在同一个坐标系里：风扇按读到的转速上限换算，功耗固定按 90 W；
+/// 功耗曲线下方带一块浅色填充，风扇只有线
+private struct FanPowerChart: NSViewRepresentable {
+    let recorder: TrendRecorder
+    let window: TimeInterval
+
+    func makeNSView(context: Context) -> FanPowerChartView {
+        let view = FanPowerChartView()
+        view.configure(recorder: recorder, window: window)
+        return view
+    }
+
+    func updateNSView(_ view: FanPowerChartView, context: Context) {
+        view.configure(recorder: recorder, window: window)
+    }
+}
+
+private final class FanPowerChartView: NSView {
+    private let fanLine = CAShapeLayer()
+    private let powerArea = CAShapeLayer()
+    private let powerLine = CAShapeLayer()
+
+    private var recorder: TrendRecorder?
+    private var trendWindow: TimeInterval = 10
+    private var limit = 50
+    private var timer: Timer?
+    private var timerInterval: TimeInterval = 0
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+
+        // 功耗曲线下面垫一块浅色填充：先加的层在下
+        powerArea.strokeColor = nil
+        layer?.addSublayer(powerArea)
+
+        for shape in [fanLine, powerLine] {
+            shape.fillColor = nil
+            shape.lineWidth = 1.25
+            shape.lineJoin = .round
+            shape.lineCap = .round
+            layer?.addSublayer(shape)
+        }
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    deinit {
+        timer?.invalidate()
+    }
+
+    func configure(recorder: TrendRecorder, window: TimeInterval) {
+        self.recorder = recorder
+        self.trendWindow = window
+        self.limit = TrendRecorder.pointCount(for: window)
+
+        // 短窗口与采样同频；长窗口每 1 秒重画一次就够
+        let interval = window > TrendRecorder.fastWindow ? 1.0 : TrendRecorder.sampleInterval
+        if timer == nil || interval != timerInterval {
+            timer?.invalidate()
+            let timer = Timer(timeInterval: interval, repeats: true) { [weak self] _ in
+                guard self?.recorder?.isPaused != true else { return }
+                self?.apply()
+            }
+            RunLoop.main.add(timer, forMode: .common)
+            self.timer = timer
+            timerInterval = interval
+        }
+        apply()
+    }
+
+    override func layout() {
+        super.layout()
+        apply()
+    }
+
+    private func apply() {
+        let inset: CGFloat = 1
+        let width = bounds.width - inset * 2
+        let height = bounds.height - inset * 2
+        guard width > 1, height > 1 else {
+            fanLine.path = nil
+            powerLine.path = nil
+            powerArea.path = nil
+            return
+        }
+
+        let long = trendWindow > TrendRecorder.fastWindow
+        let maxPoints = max(60, Int(width * 2))
+        let now = Date().timeIntervalSince1970
+        let fan = values(for: .fan, long: long, maxPoints: maxPoints, now: now)
+        let power = values(for: .power, long: long, maxPoints: maxPoints, now: now)
+
+        // 风扇按读到的上限；功耗固定 90 W
+        let fanUpper = max(recorder?.fanLimit ?? 6800, 1)
+        let powerUpper = 90.0
+        let fanPaths = paths(for: fan, upper: fanUpper, long: long, maxPoints: maxPoints, now: now, width: width, height: height, inset: inset)
+        let powerPaths = paths(for: power, upper: powerUpper, long: long, maxPoints: maxPoints, now: now, width: width, height: height, inset: inset)
+
+        var fanStroke: CGColor?
+        var powerStroke: CGColor?
+        var powerFill: CGColor?
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            fanStroke = NSColor(Palette.fan).cgColor
+            powerStroke = NSColor(Palette.power).cgColor
+            powerFill = NSColor(Palette.power).withAlphaComponent(0.10).cgColor
+        }
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        fanLine.frame = bounds
+        powerArea.frame = bounds
+        powerLine.frame = bounds
+        fanLine.path = fanPaths.line
+        fanLine.strokeColor = fanStroke
+        powerLine.path = powerPaths.line
+        powerLine.strokeColor = powerStroke
+        powerArea.path = powerPaths.area
+        powerArea.fillColor = powerFill
+        CATransaction.commit()
+    }
+
+    /// 一条线的数据：长窗口读长时历史（带时间戳），短窗口读快缓冲
+    private func values(for series: TrendRecorder.Series, long: Bool, maxPoints: Int, now: TimeInterval) -> (times: [Double], values: [Double]) {
+        guard let recorder else { return ([], []) }
+        if long {
+            return recorder.longHistory.values(for: series, window: trendWindow, maxPoints: maxPoints, now: now)
+        }
+        return ([], recorder.values(for: series, limit: limit))
+    }
+
+    /// 按上限换算成绝对高度（值到顶就是上限），画成折线和它围成的区域；长窗口里隔得太远的点断开
+    private func paths(for data: (times: [Double], values: [Double]), upper: Double, long: Bool, maxPoints: Int, now: TimeInterval, width: CGFloat, height: CGFloat, inset: CGFloat) -> (line: CGPath?, area: CGPath?) {
+        guard data.values.count >= 2 else { return (nil, nil) }
+        let line = CGMutablePath()
+        let area = CGMutablePath()
+        let gap = longGapThreshold(window: trendWindow, maxPoints: maxPoints)
+        var segment: [CGPoint] = []
+        var previousTime: TimeInterval = 0
+        for (index, value) in data.values.enumerated() {
+            let ratio = min(max(value / upper, 0), 1)
+            let position = long
+                ? longPosition(time: data.times[index], now: now, window: trendWindow)
+                : Double(index) / Double(data.values.count - 1)
+            let point = CGPoint(x: inset + width * CGFloat(position), y: inset + height * CGFloat(ratio))
+            if long {
+                if index > 0, data.times[index] - previousTime > gap {
+                    appendSegment(segment, baseline: inset, line: line, area: area)
+                    segment.removeAll(keepingCapacity: true)
+                }
+                previousTime = data.times[index]
+            }
+            segment.append(point)
+        }
+        appendSegment(segment, baseline: inset, line: line, area: area)
+        return (line, area)
+    }
+}
+
 
 // MARK: - 上下对称双线
 

@@ -131,7 +131,7 @@ extension TrendRecorder.Series {
     var prefersPeak: Bool {
         switch self {
         case .diskRead, .diskWrite, .netDown, .netUp: return true
-        case .memory, .cpu, .gpu: return false
+        case .memory, .cpu, .gpu, .fan, .power: return false
         }
     }
 }
@@ -148,7 +148,7 @@ final class TrendRecorder {
 
     /// 一条趋势线
     enum Series {
-        case memory, cpu, gpu, diskRead, diskWrite, netDown, netUp
+        case memory, cpu, gpu, diskRead, diskWrite, netDown, netUp, fan, power
     }
 
     /// 一张趋势图要用的历史采样，从旧到新
@@ -160,6 +160,8 @@ final class TrendRecorder {
         var diskWrite: [Double] = []
         var netDown: [Double] = []
         var netUp: [Double] = []
+        var fan: [Double] = []
+        var power: [Double] = []
     }
 
     private let memory = TrendSeries(capacity: capacity)
@@ -169,6 +171,8 @@ final class TrendRecorder {
     private let diskWrite = TrendSeries(capacity: capacity)
     private let netDown = TrendSeries(capacity: capacity)
     private let netUp = TrendSeries(capacity: capacity)
+    private let fan = TrendSeries(capacity: capacity)
+    private let power = TrendSeries(capacity: capacity)
 
     /// 长时历史：半小时、一小时窗口用
     let longHistory = LongHistory()
@@ -185,6 +189,8 @@ final class TrendRecorder {
 
     /// 最近一次采样的各核心占用，供每核心视图按采样频率直接读
     private(set) var coreUsage: [Double] = []
+    /// 风扇转速上限（rpm）：采样时从系统读，风扇曲线按它换算成绝对高度
+    private(set) var fanLimit: Double = 6800
 
     func start() {
         guard timer == nil else { return }
@@ -234,6 +240,15 @@ final class TrendRecorder {
         netUp.append(network.up)
         longHistory.record(series: .netDown, time: time, value: network.down)
         longHistory.record(series: .netUp, time: time, value: network.up)
+
+        // 风扇和功耗是瞬时值，直接记；上限读不到时沿用上一次的值
+        let fanSpeed = system.fanSpeed ?? 0
+        let systemPower = system.systemPower ?? 0
+        fan.append(fanSpeed)
+        power.append(systemPower)
+        longHistory.record(series: .fan, time: time, value: fanSpeed)
+        longHistory.record(series: .power, time: time, value: systemPower)
+        if let limit = system.fanLimit, limit > 0 { fanLimit = limit }
     }
 
     /// 窗口时长对应的采样点数
@@ -251,6 +266,8 @@ final class TrendRecorder {
         case .diskWrite: return diskWrite.values(limit: limit)
         case .netDown: return netDown.values(limit: limit)
         case .netUp: return netUp.values(limit: limit)
+        case .fan: return fan.values(limit: limit)
+        case .power: return power.values(limit: limit)
         }
     }
 
@@ -264,7 +281,9 @@ final class TrendRecorder {
             diskRead: diskRead.values(limit: limit),
             diskWrite: diskWrite.values(limit: limit),
             netDown: netDown.values(limit: limit),
-            netUp: netUp.values(limit: limit)
+            netUp: netUp.values(limit: limit),
+            fan: fan.values(limit: limit),
+            power: power.values(limit: limit)
         )
     }
 }

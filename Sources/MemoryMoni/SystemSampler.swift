@@ -30,6 +30,8 @@ struct SystemStats: Equatable {
     var fanSpeed: Double?
     /// 整机功耗（瓦）；读不到时为 nil
     var systemPower: Double?
+    /// 风扇转速上限（rpm，静态）；读不到时为 nil
+    var fanLimit: Double?
 }
 
 /// 核心拓扑：哪些逻辑核心是性能核、哪些是能效核。
@@ -201,7 +203,8 @@ final class SystemSampler {
             gpuModel: gpuModel,
             fps: frameRate.sample(),
             fanSpeed: fanSampler.fastest(),
-            systemPower: fanSampler.power()
+            systemPower: fanSampler.power(),
+            fanLimit: fanSampler.fanLimit()
         )
     }
 

@@ -8,7 +8,7 @@ final class HUDMenuController: NSObject, NSMenuDelegate {
 
     private let opacityValues: [Double] = [1.0, 0.85, 0.7, 0.5]
     private let intervalValues: [Double] = [1.0, 2.0, 5.0]
-    private let trendWindowValues: [Double] = [10.0, 30.0, 60.0, 1800.0, 3600.0]
+    private let trendWindowValues: [Double] = [10.0, 30.0, 60.0, 300.0, 1800.0, 3600.0]
     private let processLimitValues: [Double] = [5.0, 10.0, 15.0]
 
     private var topItem = NSMenuItem()
@@ -110,7 +110,7 @@ final class HUDMenuController: NSObject, NSMenuDelegate {
         return parent
     }
 
-    /// 趋势窗口的菜单文字：10 秒 / 30 秒 / 60 秒 / 30 分钟 / 1 小时
+    /// 趋势窗口的菜单文字：10 秒 / 30 秒 / 60 秒 / 5 分钟 / 30 分钟 / 1 小时
     private func trendWindowLabel(_ value: Double) -> String {
         if value >= 3600 { return "\(Int(value / 3600)) 小时" }
         if value > 60 { return "\(Int(value / 60)) 分钟" }

@@ -103,8 +103,8 @@ final class MemoryViewModel: ObservableObject {
         }
     }
 
-    /// 趋势窗口时长（秒）。折线图自己按采样频率来读，这里只负责记住选择
-    @Published var trendWindow: Double = 10
+    /// 趋势窗口时长（秒）。折线图自己按采样频率来读，这里只负责记住选择。默认 60 秒
+    @Published var trendWindow: Double = 60
 
     /// CPU 卡片显示每个核心的占用（true）还是总占用（false）：由右键菜单切换
     @Published var cpuShowsCores = true

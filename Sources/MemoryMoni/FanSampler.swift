@@ -89,6 +89,19 @@ final class FanSampler {
         value("PSTR")
     }
 
+    /// 风扇转速上限（rpm）：每个风扇的 F?Mx 里最大的那个；只读一次，读不到时为 nil
+    private lazy var limit: Double? = {
+        guard let count = value("FNum") else { return nil }
+        var best: Double?
+        for index in 0..<Int(count) {
+            guard let maximum = value("F\(index)Mx") else { continue }
+            best = max(best ?? maximum, maximum)
+        }
+        return best
+    }()
+
+    func fanLimit() -> Double? { limit }
+
     /// 读一个键的数值；键不存在（驱动返回 0x84）或类型不认识时为 nil
     private func value(_ key: String) -> Double? {
         guard let read = read(key) else { return nil }

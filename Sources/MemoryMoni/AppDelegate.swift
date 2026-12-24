@@ -20,6 +20,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     // 拖动：应用自己接管，不依赖系统背景拖动
     private var dragMonitor: Any?
+    /// 悬停兜底：跟踪区域偶尔会丢进入 / 离开事件（窗口移动、尺寸变化之后），定时按鼠标位置核对
+    private var hoverWatchdog: Timer?
     /// 拖动开始时鼠标相对圆环左上角的偏移，和圆环左上角相对窗口原点的偏移
     private var dragGrabOffset = NSPoint.zero
     private var dragRingOffset = NSPoint.zero
@@ -39,6 +41,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         buildPanel()
         installDragMonitor()
+        installHoverWatchdog()
 
         vm.onSettingsChanged = { [weak self] in
             self?.applySettings()
@@ -158,6 +161,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self?.handleMouse(event)
             return event
         }
+    }
+
+    /// 每半秒按鼠标位置核对一次悬停状态：跟踪区域丢了事件时，面板不会一直卡在展开，或鼠标在上面却不展开
+    private func installHoverWatchdog() {
+        let timer = Timer(timeInterval: 0.5, repeats: true) { [weak self] _ in
+            guard let self, let panel = self.panel else { return }
+            guard !self.vm.isDragging, !self.vm.isResizing else { return }
+            let inside = panel.frame.contains(NSEvent.mouseLocation)
+            if inside, !self.vm.isExpanded, !self.vm.locksThumbnail {
+                self.vm.setHover(true)
+            } else if !inside, self.vm.isExpanded, !self.vm.isLocked {
+                self.vm.setHover(false)
+            }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        hoverWatchdog = timer
     }
 
     private func handleMouse(_ event: NSEvent) {
