@@ -14,9 +14,9 @@ struct RawProcess {
 /// CPU 和磁盘要两次扫描做差分，所以采样器记着上一次的计数；只在同一个串行队列上用。
 /// 系统进程（root）读不到，排行里只有当前用户自己的进程
 final class ProcessSampler {
-    /// 排行依据
+    /// 排行依据。gpu 只用于显示：GPU 进程排行另有采样器，不参与这里的扫描
     enum Metric: String {
-        case memory, cpu, disk, network
+        case memory, cpu, disk, network, gpu
     }
 
     /// 一个进程这一轮的累计计数
@@ -76,6 +76,9 @@ final class ProcessSampler {
                 }
             case .network:
                 // 网络排行不走这条扫描：由 NetworkProcessSampler 取数
+                continue
+            case .gpu:
+                // GPU 排行不走这条扫描：由 GPUProcessSampler 取数
                 continue
             }
             rows.append((pid, value, sample.footprint))
@@ -169,12 +172,10 @@ final class ProcessSampler {
 }
 
 /// 网络占用排行：系统没有公开接口能给出每个进程的网络字节数，只有系统自带的 nettop 能给。
-/// nettop 每跑一次约 1 秒、耗约 1.4 核·秒，所以只在网络排行显示时才运行，不显示时完全不占 CPU
+/// nettop 单次采样只要几十毫秒，所以每秒跑一次单次采样，和上一次的结果做差分；
+/// 不用它自带的两次采样（要等满 1 秒、耗约 1.4 核·秒）。只在网络排行显示时才运行，不显示时完全不占 CPU
 final class NetworkProcessSampler {
-    /// 两次采样之间的间隔（秒）：nettop 只接受整数秒
-    private static let sampleGap = 1
-
-    /// 一次采样：时间（当天秒数）和每个进程的累计收发字节
+    /// 一次采样：时间和每个进程的累计收发字节
     struct Sample {
         var time: TimeInterval = 0
         var bytes: [pid_t: (in: UInt64, out: UInt64)] = [:]
@@ -182,22 +183,25 @@ final class NetworkProcessSampler {
     }
 
     private var task: Process?
+    /// 上一次采样：和新一次做差分算出速率
+    private var previous: Sample?
 
-    /// 全部进程的网络占用（每秒收发字节合计），按数值从高到低排。运行约 1 秒；只能在同一个串行队列上用
+    /// 全部进程的网络占用（每秒收发字节合计），按数值从高到低排。只能在同一个串行队列上用；
+    /// 第一次只有基准，返回空列表
     func top() -> [RawProcess] {
-        guard let output = run() else { return [] }
-        let samples = Self.parse(output)
-        guard samples.count >= 2 else { return [] }
-        let first = samples[samples.count - 2]
-        let second = samples[samples.count - 1]
-        let seconds = max(second.time - first.time, 0.1)
+        guard let output = run(), var current = Self.parse(output).last else { return [] }
+        // 用系统运行时间算间隔：nettop 给的是当天秒数，跨天会回绕
+        current.time = ProcessInfo.processInfo.systemUptime
+        defer { previous = current }
+        guard let previous else { return [] }
+        let seconds = max(current.time - previous.time, 0.1)
 
         var rows: [(pid: pid_t, value: Double, name: String)] = []
-        for (pid, now) in second.bytes {
-            guard let before = first.bytes[pid] else { continue }
+        for (pid, now) in current.bytes {
+            guard let before = previous.bytes[pid] else { continue }
             let deltaIn = now.in >= before.in ? now.in - before.in : 0
             let deltaOut = now.out >= before.out ? now.out - before.out : 0
-            rows.append((pid, Double(deltaIn + deltaOut) / seconds, second.names[pid] ?? ""))
+            rows.append((pid, Double(deltaIn + deltaOut) / seconds, current.names[pid] ?? ""))
         }
         rows.sort { $0.value != $1.value ? $0.value > $1.value : $0.name < $1.name }
 
@@ -212,17 +216,18 @@ final class NetworkProcessSampler {
         }
     }
 
-    /// 中止正在进行的取数
+    /// 中止正在进行的取数，并丢掉基准：下次显示时重新开始算
     func stop() {
         task?.terminate()
         task = nil
+        previous = nil
     }
 
-    /// 跑一次 nettop：每进程汇总、CSV、两次采样、间隔 1 秒、不解析地址
+    /// 跑一次 nettop：每进程汇总、CSV、单次采样、不解析地址
     private func run() -> String? {
         let task = Process()
         task.executableURL = URL(fileURLWithPath: "/usr/bin/nettop")
-        task.arguments = ["-P", "-L", "2", "-s", "\(Self.sampleGap)", "-x", "-n"]
+        task.arguments = ["-P", "-L", "1", "-x", "-n"]
         let pipe = Pipe()
         task.standardOutput = pipe
         task.standardError = FileHandle.nullDevice

@@ -36,6 +36,8 @@ enum HUDStyle: String {
 final class MemoryViewModel: ObservableObject {
     @Published private(set) var stats = MemoryStats()
     @Published private(set) var processes: [ProcItem] = []
+    /// GPU 占用最高的软件（只在 GPU 详情显示时更新）
+    @Published private(set) var gpuProcesses: [ProcItem] = []
     @Published private(set) var network = NetworkRate()
     @Published private(set) var system = SystemStats()
     @Published private(set) var disk: DiskRate?
@@ -115,6 +117,13 @@ final class MemoryViewModel: ObservableObject {
             if showsGPUDetail, processMetric != nil { processMetric = nil }
             // 只有 GPU 详情显示时才统计帧率
             systemSampler.setFrameRateTracking(showsGPUDetail)
+            // GPU 进程排行跟着详情一起显示
+            if showsGPUDetail {
+                sampleGPUProcesses()
+            } else {
+                gpuProcesses = []
+                gpuQueue.async { [weak self] in self?.gpuProcessSampler.reset() }
+            }
             // 底部内容变了会改内容高度，圆环面板的窗口要跟着重排
             onSettingsChanged?()
             updateNetworkSampling()
@@ -185,12 +194,15 @@ final class MemoryViewModel: ObservableObject {
     private let processQueue = DispatchQueue(label: "com.xyy.memorymoni.processes", qos: .utility)
     private let processSampler = ProcessSampler()
 
-    /// 网络排行多久取一次数据：每次取数约 1.4 核·秒
-    static let networkSampleInterval: TimeInterval = 5
-    /// 网络排行单独一条串行队列：取数要跑一秒，不能挡住内存、CPU、磁盘的扫描
+    /// 网络排行多久取一次数据：每次只跑一次单次采样，约 0.1 秒
+    static let networkSampleInterval: TimeInterval = 1
+    /// 网络排行单独一条串行队列：采样器记着上一次的读数，不能并发用
     private let networkQueue = DispatchQueue(label: "com.xyy.memorymoni.network", qos: .utility)
     private let networkProcessSampler = NetworkProcessSampler()
     private var networkTimer: Timer?
+    /// GPU 进程排行：只在 GPU 详情显示时读显卡驱动的累计时间
+    private let gpuQueue = DispatchQueue(label: "com.xyy.memorymoni.gpu", qos: .utility)
+    private let gpuProcessSampler = GPUProcessSampler()
 
     /// 弹出原生右键菜单
     func popUpMenu() {
@@ -281,6 +293,8 @@ final class MemoryViewModel: ObservableObject {
         if processMetric != nil, processMetric != .network, tick % processEvery == 0 {
             sampleProcesses()
         }
+        // GPU 占用变化快：详情显示时每次刷新都读一次
+        if showsGPUDetail, isExpanded { sampleGPUProcesses() }
     }
 
     /// 立刻刷新一次：拖动结束后补上拖动期间跳过的刷新
@@ -318,6 +332,19 @@ final class MemoryViewModel: ObservableObject {
             DispatchQueue.main.async {
                 guard !self.isDragging, self.processMetric == .network else { return }
                 self.processes = Self.makeItems(from: groups)
+            }
+        }
+    }
+
+    private func sampleGPUProcesses() {
+        guard showsGPUDetail, isExpanded, !isDragging else { return }
+        let limit = processLimit
+        gpuQueue.async { [weak self] in
+            guard let self else { return }
+            let groups = Self.group(self.gpuProcessSampler.top(), limit: limit)
+            DispatchQueue.main.async {
+                guard !self.isDragging, self.showsGPUDetail else { return }
+                self.gpuProcesses = Self.makeItems(from: groups)
             }
         }
     }

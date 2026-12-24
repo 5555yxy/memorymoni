@@ -128,7 +128,7 @@ struct HUDView: View {
             if vm.isExpanded, vm.processMetric != nil || vm.showsGPUDetail {
                 Group {
                     if vm.showsGPUDetail {
-                        GPUDetailPanel(stats: vm.system)
+                        GPUDetailPanel(stats: vm.system, processes: vm.gpuProcesses)
                             .frame(width: HUDMetrics.contentWidth(detail: vm.ringDetailWidth))
                     } else {
                         processSection
@@ -180,11 +180,13 @@ struct HUDView: View {
                     LegendItem(color: MemorySegment.app.color, name: "应用", value: ByteFormat.gb(vm.stats.app))
                     LegendItem(color: MemorySegment.compressed.color, name: "压缩", value: ByteFormat.gb(vm.stats.compressed))
                     LegendItem(color: MemorySegment.free.color, name: "空闲", value: ByteFormat.gb(vm.stats.free))
+                    LegendItem(color: .clear, name: "功耗", value: powerText)
                 }
                 VStack(alignment: .leading, spacing: 3) {
                     LegendItem(color: MemorySegment.wired.color, name: "联动", value: ByteFormat.gb(vm.stats.wired))
                     LegendItem(color: MemorySegment.cached.color, name: "缓存", value: ByteFormat.gb(vm.stats.cached))
                     LegendItem(color: .clear, name: "交换区", value: ByteFormat.gb(vm.stats.swapUsed))
+                    LegendItem(color: .clear, name: "风扇", value: fanText)
                 }
             }
         }
@@ -243,6 +245,16 @@ struct HUDView: View {
     /// CPU 卡片：总占用或每个核心，由右键菜单切换
     private var cpuCard: some View {
         CPUTrendCard(vm: vm)
+    }
+
+    /// 风扇转速（rpm）：读不到时显示占位横线
+    private var fanText: String {
+        vm.system.fanSpeed.map { String(format: "%.0f", $0) } ?? "—"
+    }
+
+    /// 整机功耗：读不到时显示占位横线
+    private var powerText: String {
+        vm.system.systemPower.map { String(format: "%.1f W", $0) } ?? "—"
     }
 
     private func percentText(_ ratio: Double?) -> String {
@@ -329,6 +341,23 @@ struct BarHUDView: View {
                 LegendItem(color: MemorySegment.cached.color, name: "缓存", value: ByteFormat.gb(vm.stats.cached))
                 LegendItem(color: MemorySegment.free.color, name: "空闲", value: ByteFormat.gb(vm.stats.free))
                 LegendItem(color: .clear, name: "交换区", value: ByteFormat.gb(vm.stats.swapUsed))
+                // 窄面板放不下两行：风扇和功耗并排一行
+                HStack(spacing: 6) {
+                    Text("风扇")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(.secondary)
+                    Text(fanText)
+                        .font(.system(size: 10.5, weight: .medium))
+                        .monospacedDigit()
+                    Spacer(minLength: 4)
+                    Text("功耗")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(.secondary)
+                    Text(powerText)
+                        .font(.system(size: 10.5, weight: .medium))
+                        .monospacedDigit()
+                }
+                .frame(height: 15)
             }
 
             TrendCard(
@@ -351,7 +380,7 @@ struct BarHUDView: View {
             DualTrendCard(label: "网络", upValue: rateText(vm.network.up), downValue: rateText(vm.network.down), recorder: vm.trendRecorder, upSeries: .netUp, downSeries: .netDown, window: vm.trendWindow, upColor: Palette.netUp, downColor: Palette.netDown, valueWidth: 54, valueSize: 8, action: { vm.toggleProcessMetric(.network) }, selected: vm.processMetric == .network, headerSpacing: 4)
 
             if vm.showsGPUDetail {
-                GPUDetailPanel(stats: vm.system)
+                GPUDetailPanel(stats: vm.system, processes: vm.gpuProcesses, compact: true)
             } else if vm.processMetric != nil {
                 processList
             }
@@ -375,6 +404,16 @@ struct BarHUDView: View {
         }
     }
 
+    /// 风扇转速（rpm）：读不到时显示占位横线
+    private var fanText: String {
+        vm.system.fanSpeed.map { String(format: "%.0f", $0) } ?? "—"
+    }
+
+    /// 整机功耗：读不到时显示占位横线
+    private var powerText: String {
+        vm.system.systemPower.map { String(format: "%.1f W", $0) } ?? "—"
+    }
+
     private func percentText(_ ratio: Double?) -> String {
         ratio.map { ByteFormat.percent($0) + "%" } ?? "—"
     }
@@ -392,6 +431,7 @@ private func processMetricTitle(_ metric: ProcessSampler.Metric) -> String {
     case .cpu: return "CPU 占用"
     case .disk: return "磁盘读写"
     case .network: return "网络占用"
+    case .gpu: return "GPU 占用"
     }
 }
 
@@ -442,6 +482,10 @@ struct GPUTrendCard: View {
 /// GPU 详情：点 GPU 卡片后在底部显示。渲染器和分块器两个计算单元各自的利用率，以及显存已用 / 已分配
 struct GPUDetailPanel: View {
     let stats: SystemStats
+    /// GPU 占用最高的软件
+    var processes: [ProcItem] = []
+    /// 窄面板：进程数放到数值下面一行
+    var compact: Bool = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 5) {
@@ -461,6 +505,24 @@ struct GPUDetailPanel: View {
             meter("分块", ratio: stats.gpuTiler, text: percentText(stats.gpuTiler))
             meter("显存", ratio: memoryRatio, text: memoryText)
             meter("帧率", ratio: fpsRatio, text: fpsText)
+
+            if !processes.isEmpty {
+                VStack(alignment: .leading, spacing: 5) {
+                    HStack {
+                        Text("占用最高")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(.tertiary)
+                        Spacer()
+                        Text("GPU 占用")
+                            .font(.system(size: 10))
+                            .foregroundStyle(.tertiary)
+                    }
+                    ForEach(processes) { process in
+                        ProcessRow(process: process, metric: .gpu, compact: compact)
+                    }
+                }
+                .padding(.top, 3)
+            }
         }
     }
 
@@ -1644,7 +1706,7 @@ struct ProcessRow: View {
     private var valueText: String {
         switch metric {
         case .memory: return ByteFormat.gb(UInt64(max(process.value, 0)))
-        case .cpu: return String(format: "%.1f%%", process.value)
+        case .cpu, .gpu: return String(format: "%.1f%%", process.value)
         case .disk, .network: return ByteFormat.rateValue(process.value) + " " + ByteFormat.rateUnit(process.value)
         }
     }

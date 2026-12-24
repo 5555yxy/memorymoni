@@ -26,6 +26,10 @@ struct SystemStats: Equatable {
     var gpuModel: String?
     /// 屏幕刷新帧率（每秒帧数）；没在统计时为 nil
     var fps: Double?
+    /// 转速最快的风扇（rpm）；读不到时为 nil
+    var fanSpeed: Double?
+    /// 整机功耗（瓦）；读不到时为 nil
+    var systemPower: Double?
 }
 
 /// 核心拓扑：哪些逻辑核心是性能核、哪些是能效核。
@@ -153,6 +157,7 @@ final class SystemSampler {
     private let gpuCoreCount: Int?
     private let gpuModel: String?
     private let frameRate = FrameRateSampler()
+    private let fanSampler = FanSampler()
 
     init() {
         var iterator: io_iterator_t = 0
@@ -194,7 +199,9 @@ final class SystemSampler {
             gpuMemoryAllocated: gpu.memoryAllocated,
             gpuCoreCount: gpuCoreCount,
             gpuModel: gpuModel,
-            fps: frameRate.sample()
+            fps: frameRate.sample(),
+            fanSpeed: fanSampler.fastest(),
+            systemPower: fanSampler.power()
         )
     }
 
