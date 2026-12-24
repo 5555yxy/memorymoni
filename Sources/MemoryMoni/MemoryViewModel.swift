@@ -113,8 +113,9 @@ final class MemoryViewModel: ObservableObject {
     @Published var showsGPUDetail = false {
         didSet {
             guard showsGPUDetail != oldValue else { return }
-            // 底部只显示一种：打开 GPU 详情时收起进程排行
+            // 底部只显示一种：打开 GPU 详情时收起进程排行和风扇功耗详情
             if showsGPUDetail, processMetric != nil { processMetric = nil }
+            if showsGPUDetail, showsFanPowerDetail { showsFanPowerDetail = false }
             // 只有 GPU 详情显示时才统计帧率
             systemSampler.setFrameRateTracking(showsGPUDetail)
             // GPU 进程排行跟着详情一起显示
@@ -136,12 +137,27 @@ final class MemoryViewModel: ObservableObject {
         }
     }
 
+    /// 底部显示风扇与功耗详情（true）还是别的；点风扇功耗卡片切换
+    @Published var showsFanPowerDetail = false {
+        didSet {
+            guard showsFanPowerDetail != oldValue else { return }
+            // 底部只显示一种：打开风扇功耗详情时收起进程排行和 GPU 详情
+            if showsFanPowerDetail {
+                if processMetric != nil { processMetric = nil }
+                if showsGPUDetail { showsGPUDetail = false }
+            }
+            // 底部内容变了会改内容高度，圆环面板的窗口要跟着重排
+            onSettingsChanged?()
+        }
+    }
+
     /// 进程列表按哪一项排行：点内存、CPU 或磁盘图选中；没有选中任何卡片时列表收起
     @Published var processMetric: ProcessSampler.Metric? = .memory {
         didSet {
             guard processMetric != oldValue else { return }
-            // 底部只显示一种：选中排行时收起 GPU 详情
+            // 底部只显示一种：选中排行时收起 GPU 详情和风扇功耗详情
             if processMetric != nil, showsGPUDetail { showsGPUDetail = false }
+            if processMetric != nil, showsFanPowerDetail { showsFanPowerDetail = false }
             if processMetric != nil { sampleProcesses() }
             // 列表显隐会改内容高度，圆环面板的窗口要跟着重排
             onSettingsChanged?()

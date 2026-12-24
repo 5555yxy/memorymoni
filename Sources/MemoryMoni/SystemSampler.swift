@@ -32,6 +32,10 @@ struct SystemStats: Equatable {
     var systemPower: Double?
     /// 风扇转速上限（rpm，静态）；读不到时为 nil
     var fanLimit: Double?
+    /// 每个风扇的实际转速和目标转速（rpm）
+    var fans: [FanReading] = []
+    /// 电池温度（°C）；读不到时为 nil
+    var batteryTemperature: Double?
 }
 
 /// 核心拓扑：哪些逻辑核心是性能核、哪些是能效核。
@@ -204,7 +208,9 @@ final class SystemSampler {
             fps: frameRate.sample(),
             fanSpeed: fanSampler.fastest(),
             systemPower: fanSampler.power(),
-            fanLimit: fanSampler.fanLimit()
+            fanLimit: fanSampler.fanLimit(),
+            fans: fanSampler.fans(),
+            batteryTemperature: fanSampler.batteryTemperature()
         )
     }
 

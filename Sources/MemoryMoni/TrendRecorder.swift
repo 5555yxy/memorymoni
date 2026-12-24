@@ -131,7 +131,7 @@ extension TrendRecorder.Series {
     var prefersPeak: Bool {
         switch self {
         case .diskRead, .diskWrite, .netDown, .netUp: return true
-        case .memory, .cpu, .gpu, .fan, .power: return false
+        case .memory, .cpu, .gpu, .fan, .power, .memoryApp, .memoryWired, .memoryCompressed: return false
         }
     }
 }
@@ -149,6 +149,8 @@ final class TrendRecorder {
     /// 一条趋势线
     enum Series {
         case memory, cpu, gpu, diskRead, diskWrite, netDown, netUp, fan, power
+        /// 内存的三个分段：内存图背景按它们画堆叠面积
+        case memoryApp, memoryWired, memoryCompressed
     }
 
     /// 一张趋势图要用的历史采样，从旧到新
@@ -162,6 +164,9 @@ final class TrendRecorder {
         var netUp: [Double] = []
         var fan: [Double] = []
         var power: [Double] = []
+        var memoryApp: [Double] = []
+        var memoryWired: [Double] = []
+        var memoryCompressed: [Double] = []
     }
 
     private let memory = TrendSeries(capacity: capacity)
@@ -173,6 +178,9 @@ final class TrendRecorder {
     private let netUp = TrendSeries(capacity: capacity)
     private let fan = TrendSeries(capacity: capacity)
     private let power = TrendSeries(capacity: capacity)
+    private let memoryApp = TrendSeries(capacity: capacity)
+    private let memoryWired = TrendSeries(capacity: capacity)
+    private let memoryCompressed = TrendSeries(capacity: capacity)
 
     /// 长时历史：半小时、一小时窗口用
     let longHistory = LongHistory()
@@ -214,9 +222,20 @@ final class TrendRecorder {
 
     /// 记一个时间点的采样：快缓冲和长时历史各记一份。时间由调用方给，自测时可以喂任意时刻
     func sample(at time: TimeInterval) {
-        let memoryUsed = Double(MemorySampler.sample().used)
+        let stats = MemorySampler.sample()
+        let memoryUsed = Double(stats.used)
         memory.append(memoryUsed)
         longHistory.record(series: .memory, time: time, value: memoryUsed)
+        // 三个分段和总量一起记：内存图背景按它们画堆叠面积
+        let app = Double(stats.app)
+        let wired = Double(stats.wired)
+        let compressed = Double(stats.compressed)
+        memoryApp.append(app)
+        memoryWired.append(wired)
+        memoryCompressed.append(compressed)
+        longHistory.record(series: .memoryApp, time: time, value: app)
+        longHistory.record(series: .memoryWired, time: time, value: wired)
+        longHistory.record(series: .memoryCompressed, time: time, value: compressed)
 
         let system = systemSampler.sample()
         coreUsage = system.coreUsage
@@ -268,6 +287,9 @@ final class TrendRecorder {
         case .netUp: return netUp.values(limit: limit)
         case .fan: return fan.values(limit: limit)
         case .power: return power.values(limit: limit)
+        case .memoryApp: return memoryApp.values(limit: limit)
+        case .memoryWired: return memoryWired.values(limit: limit)
+        case .memoryCompressed: return memoryCompressed.values(limit: limit)
         }
     }
 
@@ -283,7 +305,10 @@ final class TrendRecorder {
             netDown: netDown.values(limit: limit),
             netUp: netUp.values(limit: limit),
             fan: fan.values(limit: limit),
-            power: power.values(limit: limit)
+            power: power.values(limit: limit),
+            memoryApp: memoryApp.values(limit: limit),
+            memoryWired: memoryWired.values(limit: limit),
+            memoryCompressed: memoryCompressed.values(limit: limit)
         )
     }
 }

@@ -1,6 +1,12 @@
 import Foundation
 import IOKit
 
+/// 一个风扇的读数：实际转速和目标转速（rpm）
+struct FanReading: Equatable {
+    let speed: Double
+    let target: Double
+}
+
 /// 风扇转速和整机功耗。系统没有公开接口，这里按开源工具 Stats（exelban/stats）的做法调用 AppleSMC 用户客户端：
 /// 调用编号固定为 2，读键信息和读键值两个命令放在结构的 command 字段里。只读，不写任何键
 final class FanSampler {
@@ -87,6 +93,22 @@ final class FanSampler {
     /// 整机功耗（瓦）：PSTR 键给的就是当前这一刻的功率；读不到时为 nil
     func power() -> Double? {
         value("PSTR")
+    }
+
+    /// 每个风扇的实际转速和目标转速，按风扇编号排；读不到的风扇跳过
+    func fans() -> [FanReading] {
+        guard let count = value("FNum") else { return [] }
+        var result: [FanReading] = []
+        for index in 0..<Int(count) {
+            guard let speed = value("F\(index)Ac") else { continue }
+            result.append(FanReading(speed: speed, target: value("F\(index)Tg") ?? speed))
+        }
+        return result
+    }
+
+    /// 电池温度（°C）；读不到时为 nil
+    func batteryTemperature() -> Double? {
+        value("TB0T") ?? value("TB1T")
     }
 
     /// 风扇转速上限（rpm）：每个风扇的 F?Mx 里最大的那个；只读一次，读不到时为 nil

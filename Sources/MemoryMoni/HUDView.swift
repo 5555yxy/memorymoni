@@ -129,9 +129,12 @@ struct HUDView: View {
                     .transition(.opacity)
             }
 
-            if vm.isExpanded, vm.processMetric != nil || vm.showsGPUDetail {
+            if vm.isExpanded, vm.processMetric != nil || vm.showsGPUDetail || vm.showsFanPowerDetail {
                 Group {
-                    if vm.showsGPUDetail {
+                    if vm.showsFanPowerDetail {
+                        FanPowerPanel(stats: vm.system, recorder: vm.trendRecorder, window: vm.trendWindow)
+                            .frame(width: HUDMetrics.contentWidth(detail: vm.ringDetailWidth))
+                    } else if vm.showsGPUDetail {
                         GPUDetailPanel(stats: vm.system, processes: vm.gpuProcesses)
                             .frame(width: HUDMetrics.contentWidth(detail: vm.ringDetailWidth))
                     } else {
@@ -231,14 +234,14 @@ struct HUDView: View {
                 chartHeight: 36,
                 liveFormat: { ByteFormat.gb(UInt64($0)) },
                 bands: [
-                    TrendBand(value: Double(vm.stats.app), color: MemorySegment.app.nsColor),
-                    TrendBand(value: Double(vm.stats.wired), color: MemorySegment.wired.nsColor),
-                    TrendBand(value: Double(vm.stats.compressed), color: MemorySegment.compressed.nsColor)
+                    TrendBand(series: .memoryApp, color: MemorySegment.app.nsColor),
+                    TrendBand(series: .memoryWired, color: MemorySegment.wired.nsColor),
+                    TrendBand(series: .memoryCompressed, color: MemorySegment.compressed.nsColor)
                 ],
                 action: { vm.toggleProcessMetric(.memory) },
                 selected: vm.processMetric == .memory
             )
-            FanPowerCard(fanValue: fanText, powerValue: powerText, recorder: vm.trendRecorder, window: vm.trendWindow)
+            FanPowerCard(fanValue: fanText, powerValue: powerText, recorder: vm.trendRecorder, window: vm.trendWindow, action: { vm.showsFanPowerDetail.toggle() }, selected: vm.showsFanPowerDetail)
             HStack(spacing: 6) {
                 cpuCard
                 GPUTrendCard(vm: vm)
@@ -362,21 +365,23 @@ struct BarHUDView: View {
                 chartHeight: 36,
                 liveFormat: { ByteFormat.gb(UInt64($0)) },
                 bands: [
-                    TrendBand(value: Double(vm.stats.app), color: MemorySegment.app.nsColor),
-                    TrendBand(value: Double(vm.stats.wired), color: MemorySegment.wired.nsColor),
-                    TrendBand(value: Double(vm.stats.compressed), color: MemorySegment.compressed.nsColor)
+                    TrendBand(series: .memoryApp, color: MemorySegment.app.nsColor),
+                    TrendBand(series: .memoryWired, color: MemorySegment.wired.nsColor),
+                    TrendBand(series: .memoryCompressed, color: MemorySegment.compressed.nsColor)
                 ],
                 action: { vm.toggleProcessMetric(.memory) },
                 selected: vm.processMetric == .memory
             )
 
-            FanPowerCard(fanValue: fanText, powerValue: powerText, recorder: vm.trendRecorder, window: vm.trendWindow)
+            FanPowerCard(fanValue: fanText, powerValue: powerText, recorder: vm.trendRecorder, window: vm.trendWindow, action: { vm.showsFanPowerDetail.toggle() }, selected: vm.showsFanPowerDetail)
             CPUTrendCard(vm: vm)
             GPUTrendCard(vm: vm)
             DualTrendCard(label: "磁盘", upValue: rateText(vm.disk?.read), downValue: rateText(vm.disk?.write), recorder: vm.trendRecorder, upSeries: .diskRead, downSeries: .diskWrite, window: vm.trendWindow, upColor: Palette.diskRead, downColor: Palette.diskWrite, valueWidth: 54, valueSize: 8, upPrefix: "读 ", downPrefix: "写 ", action: { vm.toggleProcessMetric(.disk) }, selected: vm.processMetric == .disk, headerSpacing: 4)
             DualTrendCard(label: "网络", upValue: rateText(vm.network.up), downValue: rateText(vm.network.down), recorder: vm.trendRecorder, upSeries: .netUp, downSeries: .netDown, window: vm.trendWindow, upColor: Palette.netUp, downColor: Palette.netDown, valueWidth: 54, valueSize: 8, action: { vm.toggleProcessMetric(.network) }, selected: vm.processMetric == .network, headerSpacing: 4)
 
-            if vm.showsGPUDetail {
+            if vm.showsFanPowerDetail {
+                FanPowerPanel(stats: vm.system, recorder: vm.trendRecorder, window: vm.trendWindow)
+            } else if vm.showsGPUDetail {
                 GPUDetailPanel(stats: vm.system, processes: vm.gpuProcesses, compact: true)
             } else if vm.processMetric != nil {
                 processList
@@ -1001,9 +1006,9 @@ private final class LiveValueView: NSView {
     }
 }
 
-/// 趋势图背景里的一段：数值和颜色，按从下到上的顺序排
+/// 趋势图背景里的一层：数据来源和颜色，按从下到上的顺序堆叠
 struct TrendBand {
-    let value: Double
+    let series: TrendRecorder.Series
     let color: NSColor
 }
 
@@ -1219,23 +1224,75 @@ private final class TrendChartView: NSView {
             area.fillColor = fill
             for shape in bandLayers { shape.path = nil }
         } else {
-            // 背景分层：从下到上按各段占比画色块，曲线以上（缓存、空闲）不画
+            // 背景分层：按时间画堆叠面积，每层的高度是这段时间里该段的真实值。
+            // 上一层叠在下一层上面，最上面一层的上边界就是总内存曲线
             area.path = nil
-            var y = inset
+            var lowerValues: [Double] = []
             for (index, band) in bands.prefix(bandLayers.count).enumerated() {
-                let ratio = min(max((band.value - lower) / (upper - lower), 0), 1)
-                let bandHeight = height * CGFloat(ratio)
+                // 每一层和主曲线用同样的方式取数：长窗口读长时历史，短窗口读快缓冲
+                let bandTimes: [Double]
+                let bandValues: [Double]
+                if long {
+                    (bandTimes, bandValues) = recorder?.longHistory.values(for: band.series, window: trendWindow, maxPoints: maxPoints, now: now) ?? ([], [])
+                } else {
+                    bandTimes = []
+                    bandValues = recorder?.values(for: band.series, limit: limit) ?? []
+                }
+                let upperValues = stacked(lower: lowerValues, upper: bandValues)
                 bandLayers[index].frame = bounds
-                bandLayers[index].path = CGPath(rect: CGRect(x: inset, y: y, width: width, height: bandHeight), transform: nil)
+                bandLayers[index].path = bandPath(lower: lowerValues, upper: upperValues, times: bandTimes, limit: upper, long: long, maxPoints: maxPoints, now: now, width: width, height: height, inset: inset)
                 // 各段颜色压到 20% 透明度：比其它卡片的 10% 深一点，分层更容易看清
                 bandLayers[index].fillColor = band.color.withAlphaComponent(0.20).cgColor
-                y += bandHeight
+                lowerValues = upperValues
             }
             for index in bands.count..<bandLayers.count {
                 bandLayers[index].path = nil
             }
         }
         CATransaction.commit()
+    }
+
+    /// 这一层叠上去之后的上边界：逐点加上下面各层的累计值
+    private func stacked(lower: [Double], upper: [Double]) -> [Double] {
+        upper.enumerated().map { index, value in
+            value + (index < lower.count ? lower[index] : 0)
+        }
+    }
+
+    /// 一层的面积：上边界是这一层累计到的高度，下边界是下面各层累计的高度；长窗口里隔得太远的点断开
+    private func bandPath(lower: [Double], upper: [Double], times: [Double], limit: Double, long: Bool, maxPoints: Int, now: TimeInterval, width: CGFloat, height: CGFloat, inset: CGFloat) -> CGPath? {
+        guard upper.count >= 2 else { return nil }
+        let path = CGMutablePath()
+        let gap = longGapThreshold(window: trendWindow, maxPoints: maxPoints)
+        var segment: [(top: CGPoint, bottom: CGPoint)] = []
+        var previousTime: TimeInterval = 0
+        for index in 0..<upper.count {
+            let top = min(max(upper[index] / limit, 0), 1)
+            let bottom = min(max((index < lower.count ? lower[index] : 0) / limit, 0), 1)
+            let position = long
+                ? longPosition(time: times[index], now: now, window: trendWindow)
+                : Double(index) / Double(upper.count - 1)
+            let x = inset + width * CGFloat(position)
+            segment.append((CGPoint(x: x, y: inset + height * CGFloat(top)), CGPoint(x: x, y: inset + height * CGFloat(bottom))))
+            if long {
+                if index > 0, times[index] - previousTime > gap {
+                    addBand(segment, to: path)
+                    segment.removeAll(keepingCapacity: true)
+                }
+                previousTime = times[index]
+            }
+        }
+        addBand(segment, to: path)
+        return path
+    }
+
+    /// 一段面积：先沿上边界走，再沿下边界走回来，闭合
+    private func addBand(_ points: [(top: CGPoint, bottom: CGPoint)], to path: CGMutablePath) {
+        guard let first = points.first else { return }
+        path.move(to: first.top)
+        for point in points.dropFirst() { path.addLine(to: point.top) }
+        for point in points.reversed() { path.addLine(to: point.bottom) }
+        path.closeSubpath()
     }
 }
 
@@ -1250,6 +1307,10 @@ struct FanPowerCard: View {
     let window: TimeInterval
     /// 图表区高度：内存图的四分之三
     var chartHeight: CGFloat = 27
+    /// 点了这张卡片要做什么；不给就不可点
+    var action: (() -> Void)?
+    /// 是不是当前详情面板的来源：选中时底色加深，并用指标色描边
+    var selected: Bool = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 1) {
@@ -1268,7 +1329,14 @@ struct FanPowerCard: View {
         }
         .padding(.horizontal, 5)
         .padding(.vertical, 3)
-        .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 4))
+        .background(Color.primary.opacity(selected ? 0.10 : 0.06), in: RoundedRectangle(cornerRadius: 4))
+        .overlay(
+            RoundedRectangle(cornerRadius: 4)
+                .strokeBorder(Palette.fan.opacity(selected ? 0.6 : 0), lineWidth: 1)
+        )
+        .contentShape(Rectangle())
+        // 没给动作就不挂手势：空手势会把点击吃掉，卡片外层的手势就收不到了
+        .gesture(action.map { handler in TapGesture().onEnded { handler() } })
     }
 
     /// 一个色点加名称和数值
@@ -1285,6 +1353,95 @@ struct FanPowerCard: View {
                 .monospacedDigit()
                 .lineLimit(1)
         }
+    }
+}
+
+/// 风扇与功耗详情：点风扇功耗卡片后在底部显示。
+/// 两个风扇各自的实际转速和目标转速、整机功耗的当前 / 峰值 / 平均、电池温度
+struct FanPowerPanel: View {
+    let stats: SystemStats
+    let recorder: TrendRecorder
+    let window: TimeInterval
+
+    /// 功耗条形按曲线同样的上限画
+    private static let powerLimit = 90.0
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            Text("风扇与功耗")
+                .font(.system(size: 10, weight: .semibold))
+                .foregroundStyle(.tertiary)
+
+            ForEach(Array(stats.fans.enumerated()), id: \.offset) { index, fan in
+                meter("风扇 \(index + 1)", ratio: fan.speed / fanLimit, text: "\(Int(fan.speed)) / \(Int(fan.target))", color: Palette.fan)
+            }
+            meter("功耗", ratio: (stats.systemPower ?? 0) / Self.powerLimit, text: powerText, color: Palette.power)
+
+            if let peak = powerStats.peak, let average = powerStats.average {
+                Text("峰值 \(watts(peak)) · 平均 \(watts(average))")
+                    .font(.system(size: 9))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+
+            if let temperature = stats.batteryTemperature {
+                meter("电池", ratio: temperature / 60, text: String(format: "%.1f °C", temperature), color: Palette.warning)
+            }
+        }
+    }
+
+    /// 风扇条形按读到的转速上限；读不到时用 6800
+    private var fanLimit: Double {
+        max(stats.fanLimit ?? 6800, 1)
+    }
+
+    private var powerText: String {
+        stats.systemPower.map { watts($0) } ?? "—"
+    }
+
+    /// 窗口内整机功耗的峰值和平均
+    private var powerStats: (peak: Double?, average: Double?) {
+        let values: [Double]
+        if window > TrendRecorder.fastWindow {
+            let now = Date().timeIntervalSince1970
+            values = recorder.longHistory.values(for: .power, window: window, maxPoints: 300, now: now).values
+        } else {
+            values = recorder.values(for: .power, limit: TrendRecorder.pointCount(for: window))
+        }
+        guard !values.isEmpty else { return (nil, nil) }
+        return (values.max(), values.reduce(0, +) / Double(values.count))
+    }
+
+    private func watts(_ value: Double) -> String {
+        String(format: "%.1f W", value)
+    }
+
+    /// 一行指标：左边名字，中间一条按比例填充的横条，右边数值
+    private func meter(_ name: String, ratio: Double?, text: String, color: Color) -> some View {
+        HStack(spacing: 7) {
+            Text(name)
+                .font(.system(size: 10.5))
+                .foregroundStyle(.secondary)
+                .frame(width: 34, alignment: .leading)
+
+            GeometryReader { proxy in
+                ZStack(alignment: .leading) {
+                    Capsule()
+                        .fill(Palette.chartBackdrop)
+                    Capsule()
+                        .fill(color)
+                        .frame(width: proxy.size.width * min(max(ratio ?? 0, 0), 1))
+                }
+            }
+            .frame(height: 6)
+
+            Text(text)
+                .font(.system(size: 10.5, weight: .medium))
+                .monospacedDigit()
+                .lineLimit(1)
+                .frame(width: 76, alignment: .trailing)
+        }
+        .frame(height: 14)
     }
 }
 
